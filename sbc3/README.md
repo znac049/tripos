@@ -157,6 +157,27 @@ and the free-block bitmap in store. Writing a file replaces any old one.
 
 `kernel/ex` is a disc `EX` (the archive's needs the Cambridge fileserver).
 
+**Booting from a file.** stage3.sh also makes `work/stage3/tripos`: the
+same image as `tripos3.srec`, as an ELF program (`kernel/mkelf.py`: one
+segment at `$40000`, entered at its first byte), which Mega-DOS runs as
+it runs its own programs. Mega-DOS mounts each partition of the card
+(`cf0a`, `cf0b`, ...) that it can (ext2 or FAT), and finds a command in
+the current directory or in `bin` on any mounted file system. So, with a
+FAT partition after the TRIPOS one (the card as `/dev/sdX`):
+
+```
+sudo fdisk /dev/sdX            # n, p, 2, (default start), +256M; t, 2, c; w
+sudo mkfs.vfat -F 32 /dev/sdX2
+sudo mount /dev/sdX2 /mnt
+sudo mkdir -p /mnt/bin && sudo cp work/stage3/tripos /mnt/bin/
+sudo umount /mnt
+```
+
+Then, at Mega-DOS's prompt, `tripos` (or `run /cf0b/bin/tripos`).
+Mega-DOS says "cf0a: not mounted" at start-up: that's the TRIPOS
+partition, which it can't read. The program could equally go in the
+ROM disk's `bin`, with Mega-DOS's other programs.
+
 **DEBUG.** Task 2 runs DEBUG (`kernel/sbc3-debug`): TRIPOS's LSI-4
 DEBUG with what depends on the machine changed (32-bit words; functions
 are byte addresses, with their names in the 8 bytes before them; our
@@ -247,6 +268,7 @@ TRIPOS clean.
   IBM 370 or tape libraries. They are still compiled, and reported as SITE
   rather than FAIL; a NOTE appears if one starts compiling.
 - `objects.sh`: the 68030 object pipeline (above).
+- `kernel/mkelf.py`: wraps a flat image as an ELF program for Mega-DOS.
 - `stage1.sh`, `stage2.sh`, `stage3.sh`: the kernel stages (above).
 - `kernel/`: `klib68k.asm` (stage 1), `tripos68k.asm` (stages 2 and 3),
   `vasm2gas.py`, `mksrec.py`, and the BCPL: `stage1test`, `stage2test`,

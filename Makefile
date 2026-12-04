@@ -31,6 +31,8 @@ STUBS  := $(wildcard $(P)/stubs/*) $(wildcard $(P)/patches/*)
 sbc3: stage3
 	@echo
 	@echo "Boot image: $(W)/stage3/tripos3.srec (Mega-DOS: load, then go)"
+	@echo "        or: $(W)/stage3/tripos, a Mega-DOS program: put it in bin"
+	@echo "            on a FAT partition of the card, and type tripos"
 	@echo "Disc image: $(W)/stage3/tripos-disc.img ($(DISC_BLOCKS) blocks):"
 	@echo "  write it to the CF card's TRIPOS partition (MBR, type 7f), e.g."
 	@echo "  sudo dd if=$(W)/stage3/tripos-disc.img of=/dev/sdX1 bs=512 conv=fsync"

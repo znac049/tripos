@@ -5,6 +5,8 @@
 #
 # Usage: stage3.sh [CINTCODE_DIR] [DISC_BLOCKS]
 # Run build.sh and objects.sh first. Output in work/stage3/:
+#   tripos             the same, as an ELF program: put it in bin on a
+#                      FAT partition of the card and type 'tripos'
 #   tripos3.srec       load it with Mega-DOS's 'load', then 'go'
 #   tripos-disc.img    the TRIPOS disc, DISC_BLOCKS 512-byte blocks
 #                      (default 65536, 32 MB): write it to the start of
@@ -177,7 +179,9 @@ fi
 
 build BARE || exit 1
 python3 -I "$HERE/kernel/mksrec.py" "$O/tripos3-BARE.bin" 0x40000 > "$O/tripos3.srec"
+python3 -I "$HERE/kernel/mkelf.py" "$O/tripos3-BARE.bin" 0x40000 "$O/tripos"
 echo "$O/tripos3.srec: $(stat -c %s "$O/tripos3-BARE.bin") bytes (assembled with $ASM)"
+echo "$O/tripos: the same, as a Mega-DOS program (ELF)"
 mkdisc "$O/tripos-disc.img" "$BLOCKS" | tail -1
 gzip -kf9 "$O/tripos-disc.img"
 echo "$O/tripos-disc.img: $BLOCKS blocks, for a TRIPOS partition (MBR type \$7F) of at least that many sectors"

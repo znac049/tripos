@@ -138,6 +138,12 @@ Work items:
 
 Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on top of the Mega-DOS cintsys port, which would have avoided the FH3 gap. The choice is bare metal, so the file handler has to be written (item 6).
 
+## Booting from a file (4 Dec 2026)
+
+- Mega-DOS runs ELF executables (src/mega-dos/elf.c): 32-bit, big-endian, m68k, ET_EXEC, 1-16 program headers, PT_LOAD segments from _PROGRAM_BASE ($40000) up, the entry in one; `run FILE`, or a command name found in the current directory or `/<mount>/bin`. It goes through the same go_run as `go`, so the board image needs no change: `kernel/mkelf.py` wraps tripos3-BARE.bin as one RWX segment at $40000, entry $40000. stage3.sh makes `work/stage3/tripos`.
+- The card: Mega-DOS names partitions cf0a, cf0b... in MBR order and tries ext2 and FAT (12/16/32, long names) on each. A FAT partition 2 with `bin/tripos` lets the user type `tripos`. (No start-up script in Mega-DOS, so it can't boot TRIPOS by itself.)
+- Checked here: readelf/objdump read it, Mega-DOS's header and segment checks (redone in Python) pass, the image inside is byte-identical to the S-records'. Not yet on the board.
+
 ## DEBUG (4 Dec 2026)
 
 - **DEBUG task** `kernel/sbc3-debug` (task 2, pri 3500, stack 1000), from `lsi4-root/sys/bcpl/debug` (the archive's DEBUGs are the LSI-4's and the PDP-11's). Changed: function values are byte addresses and `isfun` checks the 7-character name 8 bytes before the entry; `writearg` prints names from there; frames are ours (P!0 caller P as a byte address, P!1 return, P!2 function, L0 = P!3) and `envtrace` follows them (a coroutine's function frame is above its 6-word header and co_loop's pseudo-frame; a task's START frame is at CO.FRAME); CO.RESUMEPTR is a byte address; a non-running task's P is a4 in the registers on its machine stack (TCB word 12); breakpoints set the word's first halfword to trap #14 and B lists/stores word addresses (`ba<<2` to print); `checkaddr` uses the store's extent from the chain (bank 0, the gap block ending at $10000000, bank 1) and the boot image (root node word 13, RTN_KEND, new: under qemu the image is at $80000000); print styles for 32 bits; abort messages for our codes (99 with the vector or signal, 98 with the caller). Widths: TRIPOS writef's are one character (`%IB` = 11).
@@ -145,7 +151,7 @@ Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on t
 - **Breakpoints go on without the trace bit:** at a breakpoint the kernel does the trapped instruction itself if it's `move.l a4,(a0)` ($208C, every compiled function's first), and the breakpoint stays; anything else gets its word put back. (qemu-user can't set the trace bit: move to SR is privileged.)
 - **qemu:** abort and continue (with a backtrace through the command's coroutine, "Called from" the CLI's root stack via callco), breakpoints (stop, step, stop again, delete, results right), unset global, CTRL/A ("BREAK T1" from task 3, the console handler's coroutines traced), interactive `@S02` (`S1 W1=`, backtraces of other tasks), divide by zero (signal 8; the task held, state 2). stage3.sh runs this with paced input. Standalone DEBUG reads the console itself, so piped input must come after the console handler has taken the command line; on the board interrupts are off while it runs, so typing is fine.
 - `@S02`, not `@S2`: the console handler reads two digits.
-- **Not yet on the board.** If it misbehaves there, suspects: exc_common's frame layout (format/vector at 66(sp), PC at 62(sp)), the vector 46 setup, sardch polling the DUART with interrupts off.
+- **Runs on the board** (4 Dec): every way in works there too.
 
 ## qemu as an ordinary user (4 Dec 2026)
 
@@ -161,4 +167,4 @@ Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on t
 - `kernel/memtest` on the disc: the store map, then 64 KB vectors until getvec fails, an address pattern written and checked. qemu: 1263 K words; 77 vectors, 15 in bank 1, 0 bad.
 - Not yet on the board.
 
-Stage 3 is done on the board, and bank 1 is in. Next, the user's choice of: the FAT handler (the user wants both formats), booting from a file rather than S-records; smaller: a sorted `ex`, a disc validator, OBJINFO.
+Stage 3 is done on the board, and bank 1 is in. Next, the user's choice of: the FAT handler (the user wants both formats); smaller: a sorted `ex`, a disc validator, OBJINFO.
