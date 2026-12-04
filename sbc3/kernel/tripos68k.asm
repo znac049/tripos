@@ -80,6 +80,7 @@ RTN_CLWKQ       equ     9*4
 RTN_MEMSIZE     equ     10*4
 RTN_INFO        equ     11*4
 RTN_KSTART      equ     12*4
+RTN_KEND        equ     13*4            ; (ours) the end of the boot image
 RTN_UPB         equ     24
 
 ; TCB (LIBHDR TCB.*, then ours), byte offsets
@@ -201,6 +202,28 @@ E_ACTIVATE      equ     196
 E_STORE         equ     197
 E_PKTINUSE      equ     198
 E_FREEVEC       equ     199
+E_EXCEPTION     equ     99              ; DEBUG: "trap @": arg = the PC
+
+; DEBUG's packet (deb_pkt) for standalone entry, as the PDP-11's DEBPKT:
+; mode (0 restart, 1 abort, 2 breakpoint), task (0: the kernel), code,
+; arg, then the registers d0-d7, a0-a7, pc, sr (as Linux's gregs), and
+; the exception vector (a signal under LINUX: negative)
+DEB_MODE        equ     0
+DEB_TASK        equ     4
+DEB_CODE        equ     8
+DEB_ARG         equ     12
+DEB_D0          equ     16
+DEB_A0          equ     48
+DEB_A4          equ     64
+DEB_A6          equ     72
+DEB_A7          equ     76
+DEB_PC          equ     80
+DEB_SR          equ     84
+DEB_VEC         equ     88
+DEB_LONGS       equ     23
+DEBSTACK        equ     2000            ; words: standalone DEBUG's stack
+INSTR_BPT       equ     $4e4e           ; trap #14: a breakpoint
+INSTR_ENTRY     equ     $208c           ; move.l a4,(a0): every function's first
 
 ARG2            equ     16
 ARG3            equ     20
@@ -225,6 +248,7 @@ PIT_TSR         equ     52
 PIT_COUNT       equ     6250            ; 10 MHz / 32 / 6250 = 50 Hz
 VEC_DUART       equ     64
 VEC_PIT         equ     65
+VEC_BPT         equ     46              ; trap #14
 
 ; The CompactFlash card (16-bit mode; registers every second byte)
 CF              equ     $AE0000
@@ -270,6 +294,8 @@ SYS_LSEEK       equ     19
 SYS_GETTIMEOFDAY equ    78
 SYS_POLL        equ     168
 SYS_MMAP2       equ     192
+SYS_RT_SIGACTION equ    174
+SYS_SIGALTSTACK equ     186
 LOWMEM          equ     4194304         ; mapped at 0 for the LINUX layer
 LINUXSTORE      equ     $10000
 BANK1BASE       equ     $10000000       ; bank 1 on the board (A28)
@@ -517,6 +543,29 @@ boot_common:
 
         lea     (entry,pc),a0
         move.l  a0,RTN_KSTART(a6)
+        lea     (khunk,pc),a1           ; the image's end: after the 0
+.kend:  move.l  (a1),d0                 ; that ends its objects
+        cmp.l   #T_HUNK,d0
+        bne.s   .knothunk
+        move.l  4(a1),d0
+        lea     8(a1,d0.l*4),a1
+        bra.s   .kend
+.knothunk:
+        tst.l   d0
+        beq.s   .kdone
+        addq.l  #4,a1                   ; T_END
+        bra.s   .kend
+.kdone: addq.l  #4,a1
+        move.l  a1,RTN_KEND(a6)
+
+        ; Standalone DEBUG's stack
+        move.l  #DEBSTACK,d1
+        bsr     getvec_z
+        lea     (deb_sstk,pc),a0
+        move.l  d1,(a0)
+        ifd     LINUX
+        bsr     lx_signals
+        endif
 
         ; Calling address 0 (an unset global) goes to unset_global
         move.w  #$4ef9,0                ; jmp abs.l
@@ -1190,7 +1239,9 @@ qpkt:
         bra     kerr
 .inuse: move.l  #E_PKTINUSE,d1
         moveq   #0,d2
-        bra     abort_k
+        bsr     abort_k
+        move.l  #E_PKTINUSE,d0
+        bra     kerr
 
 ; taskwait() (PDP-11 TASKWAIT): wait for a packet, and return it
         cnop    0,4
@@ -1811,39 +1862,207 @@ disc_start:
 unset_global:
         move.l  a2,d2
         move.l  #E_UNSETGLOBAL,d1
-        bra     abort_k
+        bsr     abort_k
+        moveq   #0,d1
+        bra     kret
 
-; abort(code, arg): there's no DEBUG task yet, so: report it, and hold the
-; task (as DEBUG would). If it's released, abort returns 0.
+; abort(code, arg): DEBUG, standalone (or, with no DEBUG task, a report),
+; then hold the task or go on; if it's released, abort returns 0
         cnop    0,4
         dc.b    7,"abort  "
 abort:
         move.l  ARG2(a0),d2
-abort_k:                                ; d1 = code, d2 = arg
+        bsr     abort_k
+        moveq   #0,d1
+        bra     kret
+
+; abort_k: d1 = code, d2 = arg. A subroutine: the registers are saved in
+; deb_pkt, DEBUG is called, and abort_k returns with them as they were
+; (or as DEBUG left them) and the interrupts as they were; or, if the
+; task is to be held, it is, and abort_k returns when it's released
+; (with the interrupts on).
+abort_k:
+        move.l  a6,-(sp)
+        lea     (deb_pkt,pc),a6
+        movem.l d0-d7/a0-a5,DEB_D0(a6)
+        move.l  (sp)+,DEB_A6(a6)
+        move.l  sp,DEB_A7(a6)
+        move.l  a2,DEB_PC(a6)           ; (where BCPL will go on)
+        moveq   #0,d0
+        ifnd    LINUX
+        move.w  sr,d0
+        endif
+        move.l  d0,DEB_SR(a6)
         bsr     ioff
-        movem.l d1-d2,-(sp)
-        lea     (msg_task,pc),a0
-        bsr     kputs
-        move.l  ROOTNODE+RTN_CRNTASK,d0
-        lsl.l   #2,d0
-        move.l  d0,a0
-        move.l  TCB_TASKID(a0),d0
-        bsr     kputn
-        lea     (msg_abort1,pc),a0
-        bsr     kputs
-        move.l  (sp),d0
-        bsr     kputn
-        lea     (msg_abort2,pc),a0
-        bsr     kputs
-        move.l  4(sp),d0
-        bsr     kputhex
-        lea     (msg_held,pc),a0
-        bsr     kputs
-        movem.l (sp)+,d1-d2
+        clr.l   DEB_VEC(a6)
+        move.l  #1,DEB_MODE(a6)
+        move.l  d1,DEB_CODE(a6)
+        move.l  d2,DEB_ARG(a6)
+        bsr     crntcb
+        move.l  TCB_TASKID(a0),DEB_TASK(a6)
+        bsr     deb_call
+        bsr     deb_after
+        lea     (deb_pkt,pc),a6
+        tst.l   d0
+        bne.s   .hold
+        ifnd    LINUX
+        move.w  DEB_SR+2(a6),sr
+        endif
+        movem.l DEB_D0(a6),d0-d7/a0-a5
+        move.l  DEB_A6(a6),a6
+        rts
+.hold:  movem.l DEB_D0(a6),d0-d7/a0-a5
+        move.l  DEB_A6(a6),a6
+        bra     deb_holdme
+
+; deb_holdme: hold the current task, as if called (the return address is
+; on top of the stack); when it's released, return there with every
+; register as it was
+deb_holdme:
+        movem.l d0-d1/a0/a2-a3,-(sp)
+        lea     (.back,pc),a2
+        bsr     ioff
         bsr     crntcb
         or.l    #S_HOLD,TCB_STATE(a0)
         moveq   #0,d1
         bra     yield_top
+.back:  movem.l (sp)+,d0-d1/a0/a2-a3
+        rts
+
+; deb_call: call DEBUG's START(deb_pkt), standalone: on its own stack,
+; with its global vector, interrupts off. d1 = START's result, or -1 if
+; there's no DEBUG task. Every register but sp may change.
+deb_call:
+        move.l  ROOTNODE+RTN_DEBTASK,d0
+        beq.s   .none
+        lsl.l   #2,d0
+        move.l  d0,a0
+        move.l  TCB_GBASE(a0),d0
+        beq.s   .none
+        lsl.l   #2,d0
+        move.l  d0,a5
+        move.l  G_START*4(a5),d0
+        beq.s   .none
+        move.l  d0,a1
+        move.l  (deb_sstk,pc),d0
+        beq.s   .none
+        lsl.l   #2,d0
+        move.l  d0,a0
+        sub.l   a4,a4
+        lea     (deb_pkt,pc),a2
+        move.l  a2,d1
+        lsr.l   #2,d1
+        lea     (.ret,pc),a2
+        jmp     (a1)
+.ret:   rts
+.none:  moveq   #-1,d1
+        rts
+
+; deb_after: d1 = DEBUG's result (a task to hold; 0 to go on; -1: there
+; was no DEBUG, so report it and hold the task). After a breakpoint, the
+; trapped instruction is stepped over. d0 = 1: hold the current task (it
+; has been marked held), 0: go on. a6 = deb_pkt.
+deb_after:
+        lea     (deb_pkt,pc),a6
+        cmp.l   #-1,d1
+        bne.s   .debugged
+        bsr     deb_report
+        bra.s   .holdme
+.debugged:
+        cmp.l   #2,DEB_MODE(a6)
+        bne.s   .notbpt
+        move.l  d1,-(sp)
+        bsr     deb_step
+        move.l  (sp)+,d1
+        tst.l   d0
+        bne.s   .holdme                 ; it can't go on
+.notbpt:
+        tst.l   d1
+        beq.s   .zero
+        move.l  d1,-(sp)                ; hold task d1
+        bsr     tcbfind
+        beq.s   .nf
+        or.l    #S_HOLD,TCB_STATE(a0)
+.nf:    move.l  (sp)+,d1
+        cmp.l   DEB_TASK(a6),d1
+        bne.s   .go
+        moveq   #1,d0                   ; that's the current task
+        rts
+.zero:  cmp.l   #1,DEB_MODE(a6)
+        bne.s   .go
+        cmp.l   #E_EXCEPTION,DEB_CODE(a6)
+        bne.s   .go
+        tst.l   DEB_VEC(a6)
+        bne.s   .holdme                 ; an exception: it can't go on
+.go:    moveq   #0,d0
+        rts
+.holdme:
+        bsr     crntcb
+        or.l    #S_HOLD,TCB_STATE(a0)
+        moveq   #1,d0
+        rts
+
+; deb_step: after a breakpoint, step over the trap at DEB_PC. DEBUG has
+; put the original word in DEB_CODE. A function's first instruction
+; (move.l a4,(a0)) is done here and the breakpoint stays; anything else
+; has its word put back (the breakpoint is set again when DEBUG next
+; continues). d0 = 0, or 1 if it can't go on. a6 = deb_pkt.
+deb_step:
+        move.l  DEB_PC(a6),a0
+        cmp.w   #INSTR_BPT,(a0)
+        bne.s   .ok                     ; gone: just go on
+        move.l  DEB_CODE(a6),d0
+        swap    d0
+        cmp.w   #INSTR_BPT,d0
+        beq.s   .cant                   ; DEBUG didn't know it
+        cmp.w   #INSTR_ENTRY,d0
+        bne.s   .putback
+        move.l  DEB_A0(a6),a1
+        move.l  DEB_A4(a6),(a1)
+        addq.l  #2,DEB_PC(a6)
+.ok:    moveq   #0,d0
+        rts
+.putback:
+        move.l  DEB_CODE(a6),(a0)
+        bra.s   .ok
+.cant:  moveq   #1,d0
+        rts
+
+; deb_report: no DEBUG task: say what happened
+deb_report:
+        cmp.l   #1,DEB_MODE(a6)
+        bne.s   .abort
+        cmp.l   #E_EXCEPTION,DEB_CODE(a6)
+        bne.s   .abort
+        tst.l   DEB_VEC(a6)
+        beq.s   .abort
+        lea     (msg_exc,pc),a0
+        bsr     kputs
+        move.l  DEB_VEC(a6),d0
+        bsr     kputn
+        lea     (msg_at,pc),a0
+        bsr     kputs
+        move.l  DEB_PC(a6),d0
+        bsr     kputhex
+        lea     (msg_task,pc),a0
+        bsr     kputs
+        move.l  DEB_TASK(a6),d0
+        bsr     kputn
+        bra.s   .held
+.abort: lea     (msg_task,pc),a0
+        bsr     kputs
+        move.l  DEB_TASK(a6),d0
+        bsr     kputn
+        lea     (msg_abort1,pc),a0
+        bsr     kputs
+        move.l  DEB_CODE(a6),d0
+        bsr     kputn
+        lea     (msg_abort2,pc),a0
+        bsr     kputs
+        move.l  DEB_ARG(a6),d0
+        bsr     kputhex
+.held:  lea     (msg_held,pc),a0
+        bra     kputs
 
 ; panic: a0 = a message; the kernel can't go on
 panic:  bsr     ioff
@@ -1913,7 +2132,9 @@ getvec_k:
 .corrupt:
         move.l  #E_STORE,d1
         moveq   #0,d2
-        bra     abort_k
+        bsr     abort_k
+        bsr     ioff
+        bra.s   .nostore
 
 ; getvec_z: getvec_k, and the vector zeroed (0..upb). Uses d0-d3, a0, a1.
 getvec_z:
@@ -1944,7 +2165,8 @@ freevec_k:
 .bad:   lsr.l   #2,d1
         move.l  d1,d2
         move.l  #E_FREEVEC,d1
-        bra     abort_k
+        bsr     abort_k
+        bra     ioff                    ; (and return: nothing freed)
 
         cnop    0,4
         dc.b    7,"getvec "
@@ -2131,21 +2353,37 @@ put2bytes:
         cnop    0,4
         dc.b    7,"sardch "
 sardch:
+        ifnd    LINUX
+        move.w  sr,-(sp)
+        endif
         bsr     ioff
         bsr     sys_getc
+        ifd     LINUX
+        tst.l   d0
+        bmi     lx_saeof
+        endif
         cmp.l   #13,d0
         bne.s   .notcr
         moveq   #10,d0
 .notcr: move.l  d0,d1
-        bra     kret
+        ifnd    LINUX
+        move.w  (sp)+,sr
+        endif
+        jmp     (a2)
 
         cnop    0,4
         dc.b    7,"sawrch "
 sawrch:
+        ifnd    LINUX
+        move.w  sr,-(sp)
+        endif
         bsr     ioff
         move.l  d1,d0
         bsr     kputc
-        bra     kret
+        ifnd    LINUX
+        move.w  (sp)+,sr
+        endif
+        jmp     (a2)
 
 ; Coroutines (as stage 1)
 co_loop:
@@ -2299,7 +2537,9 @@ deleteco:
 
 coerr:  move.l  #E_COROUTINE,d1
         moveq   #0,d2
-        bra     abort_k
+        bsr     abort_k
+        moveq   #0,d1
+        bra     kret
 
 ; ---------------------------------------------------------------------
 ; Kernel output (polled, interrupts off)
@@ -2379,6 +2619,98 @@ sys_putc:
         trap    #0
         movem.l (sp)+,d0-d3
 .cr:    rts
+
+; lx_signals: breakpoints (trap #14: SIGILL) and exceptions (SIGILL,
+; SIGTRAP, SIGBUS, SIGFPE, SIGSEGV) go to lx_signal, on a stack of its own
+lx_signals:
+        move.l  #2047,d1
+        bsr     getvec_z
+        lsl.l   #2,d1
+        lea     (lx_sigstk,pc),a0
+        move.l  d1,(a0)
+        move.l  #SYS_SIGALTSTACK,d0
+        move.l  a0,d1
+        moveq   #0,d2
+        trap    #0
+        lea     (lx_sigact,pc),a0
+        lea     (lx_signal,pc),a1
+        move.l  a1,(a0)
+        lea     (lx_signums,pc),a1
+.next:  moveq   #0,d1
+        move.b  (a1)+,d1
+        beq.s   .done
+        move.l  #SYS_RT_SIGACTION,d0
+        move.l  a0,d2
+        moveq   #0,d3
+        moveq   #8,d4
+        movem.l a0-a1,-(sp)
+        trap    #0
+        movem.l (sp)+,a0-a1
+        bra.s   .next
+.done:  rts
+
+; lx_signal(sig, info, ucontext): as exc_common, with Linux's gregs
+lx_signal:
+        move.l  12(sp),a3
+        lea     24(a3),a3               ; uc_mcontext.gregs
+        lea     (deb_pkt,pc),a6
+        move.l  a3,a0
+        lea     DEB_D0(a6),a1
+        moveq   #17,d0
+.cp:    move.l  (a0)+,(a1)+
+        dbra    d0,.cp
+        bsr     crntcb
+        move.l  TCB_TASKID(a0),DEB_TASK(a6)
+        move.l  4(sp),d0
+        move.l  d0,d1
+        neg.l   d1
+        move.l  d1,DEB_VEC(a6)
+        cmp.l   #4,d0                   ; SIGILL: trap #14?
+        bne.s   .exc
+        move.l  DEB_PC(a6),a0
+        cmp.w   #INSTR_BPT,-(a0)
+        bne.s   .exc
+        move.l  a0,DEB_PC(a6)
+        move.l  #2,DEB_MODE(a6)
+        move.l  (a0),DEB_CODE(a6)
+        move.l  a0,d0
+        lsr.l   #2,d0
+        move.l  d0,DEB_ARG(a6)
+        bra.s   .call
+.exc:   move.l  #1,DEB_MODE(a6)
+        move.l  #E_EXCEPTION,DEB_CODE(a6)
+        move.l  DEB_PC(a6),DEB_ARG(a6)
+.call:  move.l  a3,-(sp)
+        bsr     deb_call
+        bsr     deb_after
+        move.l  (sp)+,a3
+        lea     (deb_pkt,pc),a6
+        move.l  a3,a0                   ; the registers back
+        lea     DEB_D0(a6),a1
+        moveq   #14,d1
+.back:  move.l  (a1)+,(a0)+
+        dbra    d1,.back
+        move.l  DEB_PC(a6),64(a3)
+        tst.l   DEB_TASK(a6)
+        bne.s   .task
+        lea     (msg_inkernel,pc),a0
+        bra     panic
+.task:  tst.l   d0
+        beq.s   .ret
+        move.l  60(a3),a0               ; held: it'll call deb_holdme
+        move.l  64(a3),-(a0)
+        move.l  a0,60(a3)
+        lea     (deb_holdme,pc),a0
+        move.l  a0,64(a3)
+.ret:   rts
+
+; The end of console input in sardch (standalone DEBUG) ends the run
+lx_saeof:
+        lea     (msg_eof,pc),a0
+        bsr     kputs
+        moveq   #SYS_EXIT,d0
+        moveq   #0,d1
+        trap    #0
 
 ; sys_getc: d0 = a character, -1 at the end of input (an LF is a CR, as
 ; from a terminal)
@@ -2641,6 +2973,8 @@ bare_vectors:
         move.w  #255,d3
 .v:     move.l  a1,(a0)+
         dbra    d3,.v
+        lea     (bpt_exc,pc),a1
+        move.l  a1,VEC_BPT*4
         lea     (duart_int,pc),a1
         move.l  a1,VEC_DUART*4
         lea     (pit_int,pc),a1
@@ -2745,38 +3079,90 @@ int_exit:
         movem.l (sp)+,d0-d7/a0-a6
         rte
 
-; Any other exception: report it; a task is held, the kernel stops
+; Exceptions: a breakpoint (trap #14), or any other, which goes to
+; DEBUG as an abort (code 99, arg the PC) and can't go on. The registers
+; go to deb_pkt (and back, as DEBUG may change them); the task is held,
+; or goes on. An exception in the kernel stops it, after DEBUG.
+bpt_exc:
+        movem.l d0-d7/a0-a6,-(sp)
+        move.w  #$2700,sr
+        subq.l  #2,62(sp)               ; back to the trap
+        moveq   #2,d5
+        bra.s   exc_common
 exc_any:
         movem.l d0-d7/a0-a6,-(sp)
         move.w  #$2700,sr
-        lea     (msg_exc,pc),a0
-        bsr     kputs
+        moveq   #1,d5
+exc_common:
+        lea     (deb_pkt,pc),a6
+        move.l  sp,a0
+        lea     DEB_D0(a6),a1
+        moveq   #14,d0
+.cp:    move.l  (a0)+,(a1)+
+        dbra    d0,.cp
         moveq   #0,d0
         move.w  66(sp),d0               ; format/vector word
-        and.w   #$0fff,d0
-        lsr.w   #2,d0
-        bsr     kputn
-        lea     (msg_at,pc),a0
-        bsr     kputs
-        move.l  62(sp),d0               ; PC
-        bsr     kputhex
-        move.w  60(sp),d1
-        and.w   #$0700,d1
-        bne.s   .kernel
-        lea     (msg_task,pc),a0
-        bsr     kputs
+        move.l  d0,d1
+        and.w   #$0fff,d1
+        lsr.w   #2,d1
+        move.l  d1,DEB_VEC(a6)
+        lsr.w   #8,d0
+        lsr.w   #4,d0
+        lea     (exc_sizes,pc),a0
+        moveq   #0,d1
+        move.b  (a0,d0.w),d1
+        add.l   sp,d1
+        add.l   #60,d1
+        move.l  d1,DEB_A7(a6)           ; sp before the exception
+        move.l  62(sp),DEB_PC(a6)
+        moveq   #0,d0
+        move.w  60(sp),d0
+        move.l  d0,DEB_SR(a6)
+        move.l  d5,DEB_MODE(a6)
         bsr     crntcb
         move.l  TCB_TASKID(a0),d0
-        bsr     kputn
-        lea     (msg_held,pc),a0
-        bsr     kputs
-        bsr     crntcb
+        cmp.l   #2,d5
+        beq.s   .bpt
+        move.w  60(sp),d1
+        and.w   #$0700,d1
+        beq.s   .intask
+        moveq   #0,d0                   ; the kernel, or an interrupt
+.intask:
+        move.l  d0,DEB_TASK(a6)
+        move.l  #E_EXCEPTION,DEB_CODE(a6)
+        move.l  DEB_PC(a6),DEB_ARG(a6)
+        bra.s   .call
+.bpt:   move.l  d0,DEB_TASK(a6)
+        move.l  DEB_PC(a6),a0
+        move.l  (a0),DEB_CODE(a6)
+        move.l  a0,d0
+        lsr.l   #2,d0
+        move.l  d0,DEB_ARG(a6)
+.call:  bsr     deb_call
+        bsr     deb_after
+        lea     (deb_pkt,pc),a6
+        move.l  sp,a0                   ; the registers back
+        lea     DEB_D0(a6),a1
+        moveq   #14,d1
+.back:  move.l  (a1)+,(a0)+
+        dbra    d1,.back
+        move.l  DEB_PC(a6),62(sp)
+        tst.l   DEB_TASK(a6)
+        bne.s   .task
+        lea     (msg_inkernel,pc),a0
+        bra     panic
+.task:  tst.l   d0
+        bne.s   .hold
+        movem.l (sp)+,d0-d7/a0-a6
+        rte
+.hold:  bsr     crntcb
         or.l    #S_HOLD+S_INT,TCB_STATE(a0)
         move.l  sp,TCB_MSP(a0)
         bra     sched_top
-.kernel:
-        lea     (msg_inkernel,pc),a0
-        bra     panic
+
+; The 68030's exception frame sizes, by format
+exc_sizes:
+        dc.b    8,8,12,12,16,8,8,60,58,20,32,92,24,8,8,8
 
 ; The console drivers. Input (-3): a packet turns the receiver interrupt
 ; on; each character finishes the head packet. Output (-4): a packet's
@@ -2982,6 +3368,18 @@ idletcb:
 ipkt:   dc.l    0,0,0,0,0,0,0,0,0,0,0       ; (queued: link 0)
 swapto: dc.l    0                       ; a TCB that should run now
 bioserr:        dc.l    0
+deb_sstk:       dc.l    0               ; standalone DEBUG's stack (BCPL)
+        cnop    0,4
+deb_pkt:
+        rept    DEB_LONGS
+        dc.l    0
+        endr
+        ifd     LINUX
+lx_sigstk:      dc.l    0,0,8188        ; stack_t: sp, flags, size
+lx_sigact:      dc.l    0,$08000004,0,0,0 ; handler, SA_ONSTACK|SA_SIGINFO
+lx_signums:     dc.b    4,5,7,8,11,0
+        cnop    0,4
+        endif
 bios_bank0:     dc.l    0,0
 bios_bank1:     dc.l    0,0             ; size 0: no bank 1
 objtab: rept    32

@@ -1,0 +1,40 @@
+|| DEBUGTEST: ways into DEBUG, for testing it.
+||
+||   debugtest ABORT    abort(1234, 5678), then says it went on
+||   debugtest BPT      abort(1000, 0): set a breakpoint on G250 (BPF)
+||                      with "G250 B1", then C; BPF(1,2,3) and BPF(4,5,6)
+||                      are called, and their results printed
+||   debugtest UNSET    calls G251, which is never set
+||   debugtest DIV0     divides by 0: an exception, which can't go on
+
+SECTION "DEBUGTEST"
+
+GET "LIBHDR"
+
+GLOBAL $( bpf: 250; unset: 251 $)
+
+LET start() BE
+$( LET argv = VEC 20
+   IF rdargs("ABORT/S,BPT/S,UNSET/S,DIV0/S", argv, 20) = 0 DO
+   $( writes("Bad arguments for DEBUGTEST*N"); stop(20) $)
+   IF argv!0 DO
+   $( writes("Aborting*N")
+      abort(1234, 5678)
+      writes("Abort went on*N")
+   $)
+   IF argv!1 DO
+   $( bpf := sum3
+      writes("Set a breakpoint on G250*N")
+      abort(1000, 0)
+      writef("BPF(1,2,3) = %N*N", bpf(1, 2, 3))
+      writef("BPF(4,5,6) = %N*N", bpf(4, 5, 6))
+   $)
+   IF argv!2 DO
+      writef("Unset global gave %N*N", unset(1))
+   IF argv!3 DO
+   $( LET zero = result2 - result2
+      writef("1/0 = %N*N", 1/zero)
+   $)
+$)
+
+AND sum3(a, b, c) = a + b + c

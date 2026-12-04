@@ -157,6 +157,50 @@ and the free-block bitmap in store. Writing a file replaces any old one.
 
 `kernel/ex` is a disc `EX` (the archive's needs the Cambridge fileserver).
 
+**DEBUG.** Task 2 runs DEBUG (`kernel/sbc3-debug`): TRIPOS's LSI-4
+DEBUG with what depends on the machine changed (32-bit words; functions
+are byte addresses, with their names in the 8 bytes before them; our
+stack frames and coroutines; the breakpoint instruction; the RAM banks).
+
+- `@S02` talks to DEBUG, `@S01` to the CLI again (the console handler's
+  task numbers are two digits).
+- Standalone: the kernel calls DEBUG when a task aborts (`abort`, an
+  unset global, a store or packet fault), on CTRL/A (it stops the
+  console's current task: "BREAK T1"), at a breakpoint, and on an
+  exception (a bus or address error, divide by zero, an illegal
+  instruction...). It runs with interrupts off, reading and writing the
+  DUART itself. `C` goes on (an exception can't: the task is held), `H`
+  holds the task, which `C` in interactive DEBUG releases.
+- Addresses: `An` (absolute word), `Gn` (global), `Ln` (word n of the
+  frame's arguments and locals: L0 is P!3), `Rn` (registers: R0-R7
+  d0-d7, R8-R15 a0-a7, R16 the PC, R17 the SR; standalone), `Vn` (DEBUG's
+  variables 0-9), `Wn` (the task's TCB), `Yn` (absolute, unchecked);
+  numbers in decimal, `#` octal, `#X` hex.
+- Commands: `=` print, `N` next word, `I` follow it, `Tn` print n words,
+  `U` update, `P` put, `$C $D $O $U $X $F` print as characters, decimal,
+  octal, unsigned, hex, or (the default) function names, `X` call a
+  function, `Sn` select task n, `C`, `H`.
+- Breakpoints: `G250 B1` sets breakpoint 1 on the function in global 250
+  (any address expression for a function will do), `B0` lists them,
+  `0B1` deletes one; `Cn` at a breakpoint goes on and stops again only
+  on the nth time. A breakpoint is trap #14 in the function's first
+  halfword; going on, the kernel does that instruction itself (every
+  function starts with `move.l a4,(a0)`), so the breakpoint stays. At a
+  breakpoint the function's frame isn't made yet: its arguments are R1,
+  R2 and R3.
+- `E` then: `B` a backtrace (every frame, every coroutine), `T` the top
+  frame, `D` down a frame, `V` this frame again, `U` this coroutine,
+  `N` the next, `S`/`L` a new stack base or frame; a blank line ends it.
+- With no DEBUG task (stage 2), the kernel reports an abort or exception
+  and holds the task, as before.
+
+`kernel/debugtest` (in `C`) tries each way in: `debugtest abort`, `bpt`
+(set a breakpoint on G250, then `C`), `unset`, `div0`. Under qemu,
+breakpoint traps and exceptions arrive as signals (SIGILL, SIGFPE,
+SIGSEGV...), handled on a stack of their own; stage3.sh runs a DEBUG
+session with paced input (standalone DEBUG has to get its input after
+the console handler has taken the command line) and warns if it fails.
+
 **RAM bank 1.** The prologue asks the BIOS for bank 1 (BIOS_RAM_BANK 1)
 as well as bank 0. If it's there (4 KB or more), the store chain runs
 from the image's end to the top of bank 0, then through one block marked
@@ -207,7 +251,7 @@ TRIPOS clean.
 - `kernel/`: `klib68k.asm` (stage 1), `tripos68k.asm` (stages 2 and 3),
   `vasm2gas.py`, `mksrec.py`, and the BCPL: `stage1test`, `stage2test`,
   `nofs-handler`, `stage2-cli-init`, `sbc3-cli-init`, `sbc3-fh`, `ex`,
-  `memtest`.
+  `memtest`, `sbc3-debug`, `debugtest`.
 - `disc/tripdisc.py`: makes and reads TRIPOS discs on the host
   (`create IMG BLOCKS [NAME]`, `mkdir`, `put`, `get`, `list`, `check`).
 - `tripobj.py`: checks a TRIPOS object file (`check OBJ`), or assembles

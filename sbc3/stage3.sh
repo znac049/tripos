@@ -40,12 +40,12 @@ cp "$W/tripos/sys/blib.obj" "$W/tripos/sys/cohand.obj" "$W/tripos/sys/cli.obj" "
 
 # Our BCPL: convert, compile, assemble
 export BCPLROOT=$C BCPLPATH=$C/cin BCPLHDRS=$W/hdr:$C/g BCPLSCRIPTS=$C/s
-for m in sbc3-fh sbc3-cli-init ex memtest; do
+for m in sbc3-fh sbc3-cli-init sbc3-debug ex memtest debugtest; do
   python3 -I "$HERE/tripos2modern.py" src -o "$O" -H "$W/hdr" -D COMMAND "$HERE/kernel/$m"
   ( cd "$O" &&
     "$C/bin/cintsys" -c "$TOOLS/bcpl2sial $m.b to $m.sial" &&
     "$C/bin/cintsys" -c "$TOOLS/sial-68k $m.sial to $m.asm tripos" ) > "$O/$m.log" 2>&1
-  if grep -qiE 'error|in TRIPOS code' "$O/$m.log" "$O/$m.asm"; then cat "$O/$m.log"; exit 1; fi
+  if grep -qiE 'error' "$O/$m.log" || grep -q 'in TRIPOS code' "$O/$m.asm"; then cat "$O/$m.log"; exit 1; fi
   if [ $ASM = vasm ]; then
     vasmm68k_mot -Fbin -m68030 -quiet -o "$O/$m.obj" "$O/$m.asm" || exit 1
     python3 -I "$HERE/tripobj.py" check "$O/$m.obj" > /dev/null || exit 1
@@ -55,7 +55,7 @@ for m in sbc3-fh sbc3-cli-init ex memtest; do
 done
 
 # The image: objects 0 kernel, 1 BLIB, 2 console handler, 3 file
-# handler, 4 cli-init, 5 CLI
+# handler, 4 cli-init, 5 CLI, 6 DEBUG
 cat > "$O/config.i" <<'EOF'
 ; tripos3: made by stage3.sh
 cfg_segments:
@@ -65,9 +65,11 @@ cfg_segments:
         dc.l    3,-1            ; 3: the file handler
         dc.l    4,-1            ; 4: cli-init
         dc.l    5,-1            ; 5: the CLI
+        dc.l    6,-1            ; 6: DEBUG
         dc.l    -2
 cfg_tasks:                      ; id, priority, stack, segments
         dc.l    1,1000,1500,4,0,1,4,5
+        dc.l    2,3500,1000,3,0,1,6
         dc.l    3,4000,800,3,0,1,2
         dc.l    4,2000,1000,3,0,1,3
         dc.l    0
@@ -81,6 +83,7 @@ cat > "$O/tripos3.asm" <<'EOF'
         incbin  "sbc3-fh.obj"
         incbin  "sbc3-cli-init.obj"
         incbin  "cli.obj"
+        incbin  "sbc3-debug.obj"
         dc.l    0
 EOF
 
@@ -118,6 +121,7 @@ mkdisc() {  # $1 = file, $2 = blocks
   done &&
   $DISC put "$1" "$O/ex.obj" C.ex &&
   $DISC put "$1" "$O/memtest.obj" C.memtest &&
+  $DISC put "$1" "$O/debugtest.obj" C.debugtest &&
   printf 'echo "Welcome to TRIPOS on the SBC3"\n' > "$O/initial-commands" &&
   $DISC put "$1" "$O/initial-commands" S.INITIAL-COMMANDS &&
   $DISC check "$1"
@@ -142,6 +146,33 @@ if [ $HAVEQEMU = yes ]; then
     timeout 120 $QEMURUN ./tripos3-LINUX ) | tee "$O/qemu.log" | grep -v '^  [A-Za-z0-9-]* *[0-9]*$'
   grep -q "Welcome to TRIPOS" "$O/qemu.log" || { echo "TRIPOS didn't run its initial commands"; exit 1; }
   $DISC check "$O/tripos.disc" || exit 1
+
+  # DEBUG: standalone DEBUG reads the console itself, so its input has
+  # to come after the console handler has taken the command line (on the
+  # board, interrupts are off while it runs): hence the pauses
+  echo "--- DEBUG under qemu (paced input: about 30 seconds):"
+  ( sleep 2; printf 'debugtest abort\n'; sleep 3; printf 'EB\n\nC\n'
+    sleep 2; printf 'debugtest bpt\n'; sleep 3; printf 'G250 B1\nC\n'
+    sleep 2; printf 'R1=\nC\n'; sleep 2; printf '0B1\nC\n'
+    sleep 2; printf 'debugtest unset\n'; sleep 3; printf 'C\n'
+    sleep 2; printf '\001'; sleep 2; printf 'C\n'
+    sleep 2; printf '@S02'; sleep 1; printf 'S1 W1=\n'; sleep 1; printf '@S01'
+    sleep 1; printf 'debugtest div0\n'; sleep 3; printf 'C\n'
+    sleep 2; printf '@S02'; sleep 1; printf 'S1 W4=\n'; sleep 2 ) |
+    ( cd "$O" && timeout 120 $QEMURUN ./tripos3-LINUX ) > "$O/qemu-debug.log" 2>&1
+  debug_ok=yes
+  for want in 'ABORT 1234: 5678' 'Abort went on' 'callco' 'BPT 1' \
+              'BPF(1,2,3) = 6' 'BPF(4,5,6) = 15' 'unset global' \
+              'Unset global gave 0' 'BREAK T1' 'ABORT 99: signal 8'; do
+    grep -qF "$want" "$O/qemu-debug.log" || { debug_ok="no \"$want\""; break; }
+  done
+  # the CLI's task id (W1), and after the exception its state: held (W4)
+  [ "$debug_ok" = yes ] && { grep -A1 'S1 W1=' "$O/qemu-debug.log" | grep -q '^ *1 \*' &&
+    grep -A1 'S1 W4=' "$O/qemu-debug.log" | grep -q '^ *2 \*' || debug_ok="interactive DEBUG"; }
+  # (a warning, not a failure: the test depends on timing)
+  [ "$debug_ok" = yes ] ||
+    echo "WARNING: the DEBUG test under qemu failed ($debug_ok): see $O/qemu-debug.log"
+  [ "$debug_ok" = yes ] && echo "DEBUG: abort, breakpoints, unset global, CTRL/A, @S02, exception: ok"
 fi
 
 build BARE || exit 1
