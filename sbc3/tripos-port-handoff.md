@@ -138,6 +138,14 @@ Work items:
 
 Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on top of the Mega-DOS cintsys port, which would have avoided the FH3 gap. The choice is bare metal, so the file handler has to be written (item 6).
 
+## FAT0: (4 Dec 2026)
+
+- **Disc device -6** in the kernel: the disc driver's DCBs have a unit (DCB_UNIT, word 8: 0 TRIPOS, 1 FAT) and, under LINUX, their own file (DCB_FD, word 9). BARE: unit 1 is the first MBR partition of a FAT type ($01 $04 $06 $0B $0C $0E); LINUX: `fat.disc`.
+- **The handler** `kernel/sbc3-fat` (task 5, pri 1900, stack 2000; cli-init starts it and assigns FAT0:). The sbc3-fh skeleton (packets, cache, streams, locks); the rest FAT: the BPB at mount (FAT type by cluster count), FAT12/16/32 entries in every FAT copy, clusters allocated from a moving hint, FSInfo set to unknown on the first change. A lock key is the directory entry's position (sector*16 + slot), 0 the root; notfound is -1. Directory scans (`startdir`/`nextent`/`readent`) collect long names and use them if the checksum matches; `entryname` reads a long name backwards from an entry (within its cluster) for examineobject. New entries: an 8.3 name in one case per part gets a short entry (NT case flags for lower case), anything else long-name entries plus a unique alias; directories grow by a cluster when full (a FAT12/16 root can't). Rename makes the new entry before freeing the old (a change of case the other way round), and fixes a moved directory's `..`; it refuses to move a directory into itself.
+- Paths: '/' between names, ':' after the device; case-insensitive.
+- **qemu:** FAT12 (2 MB), FAT16 (16 MB) and FAT32 (64 MB, 512-byte clusters) images from mkfs.vfat, filled by mtools: TRIPOS lists and reads long names, writes long and mixed-case names, copies 23 and 36 KB files in and out byte for byte, makes, renames (across directories, and case only) and deletes; fsck.fat -n clean; `..` of a moved directory right; FSInfo unknown. In stage3.sh (skipped without dosfstools and mtools).
+- **Not yet on the board.**
+
 ## Booting from a file (4 Dec 2026)
 
 - Mega-DOS runs ELF executables (src/mega-dos/elf.c): 32-bit, big-endian, m68k, ET_EXEC, 1-16 program headers, PT_LOAD segments from _PROGRAM_BASE ($40000) up, the entry in one; `run FILE`, or a command name found in the current directory or `/<mount>/bin`. It goes through the same go_run as `go`, so the board image needs no change: `kernel/mkelf.py` wraps tripos3-BARE.bin as one RWX segment at $40000, entry $40000. stage3.sh makes `work/stage3/tripos`.
@@ -167,4 +175,4 @@ Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on t
 - `kernel/memtest` on the disc: the store map, then 64 KB vectors until getvec fails, an address pattern written and checked. qemu: 1263 K words; 77 vectors, 15 in bank 1, 0 bad.
 - Not yet on the board.
 
-Stage 3 is done on the board, and bank 1 is in. Next, the user's choice of: the FAT handler (the user wants both formats); smaller: a sorted `ex`, a disc validator, OBJINFO.
+Stage 3 is done on the board, with bank 1, DEBUG, booting from a file; FAT0: works under qemu. Next, the user's choice of the smaller items: a sorted `ex`, a disc validator, OBJINFO, BS as an erase key in the console handler.

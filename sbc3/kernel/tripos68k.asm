@@ -39,7 +39,8 @@
 ; BCPL runs with interrupts on (SR $2000). Kernel primitives run with
 ; interrupts off, from entry until they return or switch tasks.
 ;
-; Devices: -3 console input, -4 console output, -5 the disc. A DCB
+; Devices: -3 console input, -4 console output, -5 the TRIPOS disc, -6
+; the FAT partition. A DCB
 ; (68030 layout, ours) is: DCB_DRIVER (BCPL pointer to the
 ; driver: word 0 its init routine, word 1 its uninit routine), DCB_ID,
 ; DCB_WKQ, DCB_START, DCB_STOP, DCB_INT (routine addresses), then device
@@ -278,6 +279,8 @@ DISC_WRITE      equ     2
 DISC_SIZE       equ     3               ; res1 := the number of blocks
 DCB_BASE        equ     6*4             ; the partition's first sector
 DCB_SIZE        equ     7*4             ; and its size (0: no disc)
+DCB_UNIT        equ     8*4             ; 0 the TRIPOS partition, 1 FAT
+DCB_FD          equ     9*4             ; (LINUX) the file
 E_NOTMOUNTED    equ     218
 E_DISCIO        equ     219             ; (a transfer failed)
 
@@ -744,7 +747,7 @@ boot_common:
         lea     (dcb_conout,pc),a3
         moveq   #4,d0
         bsr     plantdev
-        lea     (disc_driver,pc),a0     ; the disc, -5
+        lea     (disc_driver,pc),a0     ; the discs: -5 TRIPOS, -6 FAT
         lea     (disc_init,pc),a1
         move.l  a1,(a0)
         lea     (disc_uninit,pc),a1
@@ -753,7 +756,13 @@ boot_common:
         lsr.l   #2,d0
         lea     (dcb_disc,pc),a3
         move.l  d0,DCB_DRIVER(a3)
+        move.l  d0,-(sp)
         moveq   #5,d0
+        bsr     plantdev
+        move.l  (sp)+,d0
+        lea     (dcb_fat,pc),a3
+        move.l  d0,DCB_DRIVER(a3)
+        moveq   #6,d0
         bsr     plantdev
 
         ; Start the clock and the devices' interrupts
@@ -1795,15 +1804,19 @@ dcb_conin:
 dcb_conout:
         dc.l    0,0,0,0,0,0,0,0,0
 
-; The disc (-5): one 512-byte block per packet, done at once (polled
-; PIO on the board; a file under LINUX), so the start routine finishes
-; the packet itself. Block numbers count from the start of the TRIPOS
-; partition (BARE: the first MBR partition of type $7F; LINUX: the file
-; tripos.disc).
+; The discs (-5, -6): one 512-byte block per packet, done at once
+; (polled PIO on the board; a file under LINUX), so the start routine
+; finishes the packet itself. Block numbers count from the start of the
+; partition. -5 (unit 0) is the TRIPOS partition (BARE: the first MBR
+; partition of type $7F; LINUX: the file tripos.disc); -6 (unit 1) the
+; FAT one (BARE: the first of type $01 $04 $06 $0B $0C $0E; LINUX: the
+; file fat.disc).
 
         cnop    0,4
 dcb_disc:
-        dc.l    0,0,0,0,0,0,0,0,0
+        dc.l    0,0,0,0,0,0,0,0,0,0
+dcb_fat:
+        dc.l    0,0,0,0,0,0,0,0,1,0
 disc_driver:
         dc.l    0,0
 
@@ -2878,20 +2891,23 @@ lx_duninit:
 lx_driver:
         dc.l    0,0                     ; init, uninit (set at boot)
 
-; The disc under LINUX: the file tripos.disc (in the current directory)
+; The discs under LINUX: the files tripos.disc (unit 0) and fat.disc
+; (unit 1), in the current directory
 sys_discinit:
         movem.l d1-d3/a0,-(sp)
         clr.l   DCB_SIZE(a3)
         moveq   #SYS_OPEN,d0
         lea     (lx_discname,pc),a0
-        move.l  a0,d1
+        tst.l   DCB_UNIT(a3)
+        beq.s   .named
+        lea     (lx_fatname,pc),a0
+.named: move.l  a0,d1
         moveq   #2,d2                   ; O_RDWR
         moveq   #0,d3
         trap    #0
         tst.l   d0
         bmi.s   .none
-        lea     (lx_discfd,pc),a0
-        move.l  d0,(a0)
+        move.l  d0,DCB_FD(a3)
         move.l  d0,d1
         moveq   #SYS_LSEEK,d0
         moveq   #0,d2
@@ -2906,7 +2922,8 @@ sys_discinit:
 .none:  movem.l (sp)+,d1-d3/a0
         rts
 
-; sys_discread/write: d1 = sector, a0 = buffer; d0 = 0 if it worked
+; sys_discread/write: d1 = sector, a0 = buffer, a3 = the DCB; d0 = 0 if
+; it worked
 sys_discread:
         moveq   #SYS_READ,d0
         bra.s   lx_discio
@@ -2919,11 +2936,11 @@ lx_discio:
         move.l  d1,d2
         lsl.l   d0,d2
         moveq   #SYS_LSEEK,d0
-        move.l  (lx_discfd,pc),d1
+        move.l  DCB_FD(a3),d1
         moveq   #0,d3
         trap    #0
         move.l  (sp)+,d0
-        move.l  (lx_discfd,pc),d1
+        move.l  DCB_FD(a3),d1
         move.l  12(sp),d2               ; the buffer (saved a0)
         move.l  #512,d3
         trap    #0
@@ -2935,8 +2952,8 @@ lx_discio:
 .done:  movem.l (sp)+,d1-d3/a0
         rts
 
-lx_discfd:      dc.l    0
 lx_discname:    dc.b    "tripos.disc",0
+lx_fatname:     dc.b    "fat.disc",0
         cnop    0,4
 lx_lasttime:    dc.l    0,0
 lx_eof:         dc.l    0
@@ -3198,8 +3215,9 @@ du_out_stop:
 du_uninit:
         rts
 
-; The disc on the board: the CompactFlash card, polled, 16-bit transfers.
-; The TRIPOS partition is the first MBR partition of type $7F.
+; The discs on the board: the CompactFlash card, polled, 16-bit
+; transfers. Unit 0 is the first MBR partition of type $7F (TRIPOS),
+; unit 1 the first FAT one.
 sys_discinit:
         movem.l d1-d4/a0-a1,-(sp)
         clr.l   DCB_SIZE(a3)
@@ -3220,9 +3238,19 @@ sys_discinit:
         bne.s   .none
         lea     446(a0),a0
         moveq   #3,d4
-.part:  cmp.b   #PART_TRIPOS,4(a0)
+.part:  move.b  4(a0),d0
+        tst.l   DCB_UNIT(a3)
+        bne.s   .fat
+        cmp.b   #PART_TRIPOS,d0
         beq.s   .found
-        lea     16(a0),a0
+        bra.s   .nextp
+.fat:   lea     (fat_types,pc),a1
+.ftype: tst.b   (a1)
+        beq.s   .nextp
+        cmp.b   (a1)+,d0
+        bne.s   .ftype
+        bra.s   .found
+.nextp: lea     16(a0),a0
         dbra    d4,.part
         bra.s   .none
 .found: lea     8(a0),a0                ; little-endian start and size
@@ -3240,6 +3268,10 @@ sys_discinit:
         dbra    d1,.byte
         addq.l  #4,a0
         rts
+
+fat_types:
+        dc.b    $01,$04,$06,$0b,$0c,$0e,0   ; FAT12, FAT16 (CHS and LBA), FAT32
+        cnop    0,4
 
 ; cf_wait: wait for the card not to be busy; Z clear if it never was
 cf_wait:

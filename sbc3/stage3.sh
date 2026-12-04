@@ -42,7 +42,7 @@ cp "$W/tripos/sys/blib.obj" "$W/tripos/sys/cohand.obj" "$W/tripos/sys/cli.obj" "
 
 # Our BCPL: convert, compile, assemble
 export BCPLROOT=$C BCPLPATH=$C/cin BCPLHDRS=$W/hdr:$C/g BCPLSCRIPTS=$C/s
-for m in sbc3-fh sbc3-cli-init sbc3-debug ex memtest debugtest; do
+for m in sbc3-fh sbc3-fat sbc3-cli-init sbc3-debug ex memtest debugtest; do
   python3 -I "$HERE/tripos2modern.py" src -o "$O" -H "$W/hdr" -D COMMAND "$HERE/kernel/$m"
   ( cd "$O" &&
     "$C/bin/cintsys" -c "$TOOLS/bcpl2sial $m.b to $m.sial" &&
@@ -57,7 +57,7 @@ for m in sbc3-fh sbc3-cli-init sbc3-debug ex memtest debugtest; do
 done
 
 # The image: objects 0 kernel, 1 BLIB, 2 console handler, 3 file
-# handler, 4 cli-init, 5 CLI, 6 DEBUG
+# handler, 4 cli-init, 5 CLI, 6 DEBUG, 7 the FAT handler
 cat > "$O/config.i" <<'EOF'
 ; tripos3: made by stage3.sh
 cfg_segments:
@@ -68,10 +68,12 @@ cfg_segments:
         dc.l    4,-1            ; 4: cli-init
         dc.l    5,-1            ; 5: the CLI
         dc.l    6,-1            ; 6: DEBUG
+        dc.l    7,-1            ; 7: the FAT handler
         dc.l    -2
 cfg_tasks:                      ; id, priority, stack, segments
         dc.l    1,1000,1500,4,0,1,4,5
         dc.l    2,3500,1000,3,0,1,6
+        dc.l    5,1900,2000,3,0,1,7
         dc.l    3,4000,800,3,0,1,2
         dc.l    4,2000,1000,3,0,1,3
         dc.l    0
@@ -86,6 +88,7 @@ cat > "$O/tripos3.asm" <<'EOF'
         incbin  "sbc3-cli-init.obj"
         incbin  "cli.obj"
         incbin  "sbc3-debug.obj"
+        incbin  "sbc3-fat.obj"
         dc.l    0
 EOF
 
@@ -148,6 +151,46 @@ if [ $HAVEQEMU = yes ]; then
     timeout 120 $QEMURUN ./tripos3-LINUX ) | tee "$O/qemu.log" | grep -v '^  [A-Za-z0-9-]* *[0-9]*$'
   grep -q "Welcome to TRIPOS" "$O/qemu.log" || { echo "TRIPOS didn't run its initial commands"; exit 1; }
   $DISC check "$O/tripos.disc" || exit 1
+
+  # FAT0: the FAT handler on FAT12, FAT16 and FAT32 images made by
+  # mkfs.vfat and filled by mtools; fsck.fat and mtools check what TRIPOS
+  # wrote (long names, directories, renames, deletes, files read back)
+  MKFS=$(command -v mkfs.vfat || command -v /usr/sbin/mkfs.vfat)
+  FSCK=$(command -v fsck.fat || command -v /usr/sbin/fsck.fat)
+  if [ -n "$MKFS" ] && [ -n "$FSCK" ] && command -v mcopy >/dev/null; then
+    export MTOOLS_SKIP_CHECK=1
+    printf 'hello from linux\n' > "$O/hello.txt"
+    for spec in "12 2 " "16 16 " "32 64 -s 1"; do
+      set -- $spec; T=$1; MB=$2; shift 2
+      rm -f "$O/fat.disc"
+      dd if=/dev/zero of="$O/fat.disc" bs=1M count=$MB status=none
+      "$MKFS" -F $T "$@" -n FAT$T "$O/fat.disc" > /dev/null &&
+      mcopy -i "$O/fat.disc" "$O/hello.txt" ::hello.txt &&
+      mmd -i "$O/fat.disc" "::Sub Dir" &&
+      mcopy -i "$O/fat.disc" "$O/hello.txt" "::Sub Dir/A Long Name.text" || exit 1
+      printf '%s\n' 'ex fat0:' 'type "fat0:sub dir/a long name.text"' \
+        'copy c.edit to fat0:edit.obj' \
+        'copy c.bcpl-cg to "fat0:Sub Dir/A rather long file name, with spaces.obj"' \
+        'createdir fat0:newdir' 'rename fat0:hello.txt as fat0:newdir/Hello.TXT' \
+        'rename "fat0:Sub Dir" as "fat0:newdir/Sub Dir"' 'copy fat0:edit.obj to t.edit' \
+        'delete fat0:edit.obj' 'ex fat0:newdir' |
+        ( cd "$O" && timeout 120 $QEMURUN ./tripos3-LINUX ) > "$O/qemu-fat$T.log" 2>&1
+      fat_ok=yes
+      "$FSCK" -n "$O/fat.disc" > "$O/fsck-fat$T.log" 2>&1 || fat_ok="fsck.fat"
+      mcopy -n -i "$O/fat.disc" "::newdir/Sub Dir/A rather long file name, with spaces.obj" "$O/fat.back" &&
+        cmp -s "$O/fat.back" "$W/tripos/c/bcpl-cg.obj" || fat_ok="a file written"
+      mdir -i "$O/fat.disc" ::newdir | grep -q "Hello.TXT" || fat_ok="a rename"
+      mdir -i "$O/fat.disc" :: | grep -q "edit" && fat_ok="a delete"
+      grep -q "hello from linux" "$O/qemu-fat$T.log" || fat_ok="a long name read"
+      $DISC get "$O/tripos.disc" T.edit "$O/edit.back" > /dev/null &&
+        cmp -s "$O/edit.back" "$W/tripos/c/edit.obj" || fat_ok="a file read"
+      [ "$fat_ok" = yes ] ||
+        { cat "$O/qemu-fat$T.log" "$O/fsck-fat$T.log"; echo "FAT$T test: $fat_ok"; exit 1; }
+    done
+    echo "FAT0: FAT12, FAT16, FAT32 read and written, checked by fsck.fat and mtools: ok"
+  else
+    echo "(FAT0 not tested: mkfs.vfat, fsck.fat (dosfstools) and mtools are needed)"
+  fi
 
   # DEBUG: standalone DEBUG reads the console itself, so its input has
   # to come after the console handler has taken the command line (on the

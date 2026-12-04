@@ -18,6 +18,8 @@ $(
    maxglob  : ug+350
 $)
 
+MANIFEST $( fat.task = 5 $)
+
 LET cli.init(parm.pkt) = VALOF
  $( LET pkt = VEC pkt.arg6
     LET prompt = "%N> "
@@ -43,7 +45,12 @@ LET cli.init(parm.pkt) = VALOF
     pkt!pkt.type := action.startup
     UNLESS qpkt(pkt)=0 DO taskwait()
 
+    pkt!pkt.id := fat.task               // the FAT handler
+    pkt!pkt.type := action.startup
+    UNLESS qpkt(pkt)=0 DO taskwait()
+
     make.task.assignment("CF0", task.filehandler)
+    make.task.assignment("FAT0", fat.task)
     make.dir.assignment("SYS", "CF0:")
     make.dir.assignment("T", "SYS:T")
 

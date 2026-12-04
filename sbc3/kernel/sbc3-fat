@@ -1,0 +1,1238 @@
+|| The SBC3 FAT handler (task 5, FAT0:): the first FAT partition of the
+|| CompactFlash card (the disc device -6), FAT12, FAT16 or FAT32, with
+|| long names (VFAT), read and written.
+||
+|| The TRIPOS file handler protocol, as the SBC3 file handler (sbc3-fh):
+|| one packet at a time, a sector cache written through. Paths use '/'
+|| between names (FAT names have dots in them); a name may start with
+|| "device:". Names are matched without regard to case.
+||
+|| A lock's key is the position of the object's directory entry (its
+|| sector * 16 + its slot), 0 for the root. A long name is taken from the
+|| entries before the short one if their checksum matches it. A new name
+|| that is a valid 8.3 name in one case (each part) gets a short entry
+|| only (with the case flags Linux and Windows use for lower case);
+|| anything else gets long-name entries and a unique short alias
+|| (NAME~1.EXT). On FAT32, the FSInfo sector's free count and next free
+|| cluster are set to "unknown" when the FAT is first changed.
+
+SECTION "SBC3-FAT"
+
+GET "LIBHDR"
+GET "IOHDR"
+GET "MANHDR"
+GET "FH3MANIFESTS"
+
+MANIFEST $(
+   secbytes    = 512
+   secupb      = 127            || words in a sector, less one
+   disc.dev    = -6
+   disc.read   = 1
+   disc.write  = 2
+   disc.size   = 3
+   ncache      = 24
+   bufbytes    = 512
+   notfound    = -1             || (0 is the root's key)
+   maxname     = 255
+   infoname    = 107            || the longest name examine gives
+
+   a.ro        = #X01           || attributes
+   a.vol       = #X08
+   a.dir       = #X10
+   a.arch      = #X20
+   a.lfn       = #X0F
+
+   e.attr      = 11             || a directory entry's fields (bytes)
+   e.ntres     = 12
+   e.ctime     = 14
+   e.cdate     = 16
+   e.adate     = 18
+   e.clushi    = 20
+   e.mtime     = 22
+   e.mdate     = 24
+   e.cluslo    = 26
+   e.size      = 28
+
+   it.dc       = 0              || a directory scan: the directory's
+   it.clus     = 1              || cluster (0: the root), the cluster,
+   it.sec      = 2              || the sector in it, that sector, and
+   it.abs      = 3              || the entry in that
+   it.idx      = 4
+   it.upb      = 4
+
+   fcb.key     = 0              || an open file
+   fcb.first   = 1
+   fcb.size    = 2
+   fcb.pos     = 3
+   fcb.clus    = 4              || reading: the cluster at fcb.cidx
+   fcb.cidx    = 5
+   fcb.buf     = 6
+   fcb.output  = 7
+   fcb.last    = 8              || writing: the last cluster
+   fcb.cur     = 9              || and the sector being filled
+   fcb.cursec  = 10
+   fcb.upb     = 10
+$)
+
+GLOBAL $(
+   mounted     : ug+10
+   fattype     : ug+11          || 12, 16 or 32
+   spc         : ug+12          || sectors per cluster
+   fatstart    : ug+13
+   fatsecs     : ug+14
+   nfats       : ug+15
+   rootstart   : ug+16          || FAT12/16: the root directory's region
+   rootsecs    : ug+17
+   rootclus    : ug+18          || FAT32: the root's first cluster
+   datastart   : ug+19
+   nclusters   : ug+20
+   fsinfo      : ug+21
+   fsdirty     : ug+22
+   freehint    : ug+23
+   cachekey    : ug+24
+   cachebuf    : ug+25
+   cacheage    : ug+26
+   clock       : ug+27
+   lfnbuf      : ug+28          || the long name being collected (UCS-2)
+   lfnlen      : ug+29
+   lfnchk      : ug+30
+   lfnnext     : ug+31          || the next part expected (0: complete)
+   lfnstart    : ug+32          || the key of its first entry
+   zerosec     : ug+33
+   lfnoffs     : ug+34
+$)
+
+LET start(pkt) BE
+$( init()
+   $( handle(pkt)
+      pkt := taskwait()
+   $) REPEAT
+$)
+
+|| The disc and the cache
+
+AND devio(type, buf, sec) = sendpkt(notinuse, disc.dev, type, 0, 0, buf, sec)
+
+AND getblk(sec) = VALOF
+$( LET slot = findslot(sec)
+   IF cachekey!slot = sec RESULTIS cachebuf!slot
+   cachekey!slot := -1
+   UNLESS devio(disc.read, cachebuf!slot, sec) RESULTIS 0
+   cachekey!slot := sec
+   RESULTIS cachebuf!slot
+$)
+
+AND findslot(sec) = VALOF
+$( LET best = 0
+   clock := clock + 1
+   FOR i = 0 TO ncache-1 DO
+   $( IF cachekey!i = sec DO $( cacheage!i := clock; RESULTIS i $)
+      IF cacheage!i < cacheage!best DO best := i
+   $)
+   cacheage!best := clock
+   RESULTIS best
+$)
+
+|| Write a sector from its cache buffer
+AND putsec(sec, b) = devio(disc.write, b, sec)
+
+|| Write a sector from a buffer of its own: the cache mustn't keep an old
+|| copy
+AND writesec(sec, buf) = VALOF
+$( FOR i = 0 TO ncache-1 IF cachekey!i = sec DO cachekey!i := -1
+   RESULTIS devio(disc.write, buf, sec)
+$)
+
+|| Little-endian fields
+AND g16(b, o) = b%o | (b%(o+1) << 8)
+AND g32(b, o) = g16(b, o) | (g16(b, o+2) << 16)
+AND p16(b, o, v) BE $( b%o := v & 255; b%(o+1) := (v >> 8) & 255 $)
+AND p32(b, o, v) BE $( p16(b, o, v & #XFFFF); p16(b, o+2, (v >> 16) & #XFFFF) $)
+
+|| Mounting: the boot sector (BPB)
+
+AND init() BE
+$( cachekey := getvec(ncache)
+   cachebuf := getvec(ncache)
+   cacheage := getvec(ncache)
+   FOR i = 0 TO ncache-1 DO
+   $( cachekey!i, cacheage!i := -1, 0
+      cachebuf!i := getvec(secupb)
+   $)
+   lfnbuf := getvec(maxname + 13)
+   zerosec := getvec(secupb)
+   FOR i = 0 TO secupb DO zerosec!i := 0
+   lfnoffs := TABLE 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30
+   clock, mounted, fsdirty, freehint, lfnnext := 0, FALSE, FALSE, 2, -1
+   IF devio(disc.size, 0, 0) < 16 RETURN
+   $( LET b = getblk(0)
+      LET reserved, rootents, total, fatsz = ?, ?, ?, ?
+      IF b = 0 RETURN
+      UNLESS g16(b, 510) = #XAA55 & g16(b, 11) = secbytes RETURN
+      spc := b%13
+      reserved := g16(b, 14)
+      nfats := b%16
+      rootents := g16(b, 17)
+      total := g16(b, 19)
+      IF total = 0 DO total := g32(b, 32)
+      fatsz := g16(b, 22)
+      IF fatsz = 0 DO fatsz := g32(b, 36)
+      IF spc = 0 | nfats = 0 | fatsz = 0 | reserved = 0 RETURN
+      rootsecs := (rootents * 32 + secbytes - 1) / secbytes
+      fatstart, fatsecs := reserved, fatsz
+      rootstart := reserved + nfats * fatsz
+      datastart := rootstart + rootsecs
+      nclusters := (total - datastart) / spc
+      fattype := nclusters < 4085 -> 12, nclusters < 65525 -> 16, 32
+      rootclus, fsinfo := 0, 0
+      IF fattype = 32 DO rootclus, fsinfo := g32(b, 44), g16(b, 48)
+   $)
+   mounted := TRUE
+$)
+
+|| The FAT
+
+AND eoc() = fattype = 12 -> #XFFF, fattype = 16 -> #XFFFF, #X0FFFFFFF
+
+|| The end of a chain (or something that can't be followed)
+AND iseoc(c) = c < 2 | c > nclusters + 1
+
+AND fatbyte(base, off) = VALOF
+$( LET b = getblk(base + off / secbytes)
+   RESULTIS b = 0 -> 0, b%(off REM secbytes)
+$)
+
+AND setfatbyte(base, off, v) BE
+$( LET s = base + off / secbytes
+   LET b = getblk(s)
+   UNLESS b = 0 DO $( b%(off REM secbytes) := v; putsec(s, b) $)
+$)
+
+AND fatget(c) = VALOF SWITCHON fattype INTO
+$( CASE 32:
+   $( LET off = c * 4
+      LET b = getblk(fatstart + off / secbytes)
+      RESULTIS b = 0 -> eoc(), g32(b, off REM secbytes) & #X0FFFFFFF
+   $)
+   CASE 16:
+   $( LET off = c * 2
+      LET b = getblk(fatstart + off / secbytes)
+      RESULTIS b = 0 -> eoc(), g16(b, off REM secbytes)
+   $)
+   DEFAULT:
+   $( LET off = c + c / 2
+      LET v = fatbyte(fatstart, off) | (fatbyte(fatstart, off+1) << 8)
+      RESULTIS (c & 1) = 1 -> v >> 4, v & #XFFF
+   $)
+$)
+
+|| Set cluster c's entry in every copy of the FAT
+AND fatput(c, v) BE
+$( FOR f = 0 TO nfats-1 DO
+   $( LET base = fatstart + f * fatsecs
+      SWITCHON fattype INTO
+      $( CASE 32:
+         $( LET off = c * 4
+            LET s = base + off / secbytes
+            LET o = off REM secbytes
+            LET b = getblk(s)
+            UNLESS b = 0 DO
+            $( p32(b, o, (g32(b, o) & #XF0000000) | (v & #X0FFFFFFF))
+               putsec(s, b)
+            $)
+            ENDCASE
+         $)
+         CASE 16:
+         $( LET off = c * 2
+            LET s = base + off / secbytes
+            LET b = getblk(s)
+            UNLESS b = 0 DO $( p16(b, off REM secbytes, v); putsec(s, b) $)
+            ENDCASE
+         $)
+         DEFAULT:
+         $( LET off = c + c / 2
+            TEST (c & 1) = 1
+            THEN $( setfatbyte(base, off,
+                       (fatbyte(base, off) & #X0F) | ((v << 4) & #XF0))
+                    setfatbyte(base, off+1, (v >> 4) & #XFF)
+                 $)
+            OR $( setfatbyte(base, off, v & #XFF)
+                  setfatbyte(base, off+1,
+                     (fatbyte(base, off+1) & #XF0) | ((v >> 8) & #X0F))
+               $)
+         $)
+      $)
+   $)
+   touchfsinfo()
+$)
+
+|| FAT32: say the free count and next free cluster aren't known
+AND touchfsinfo() BE IF fattype = 32 & NOT fsdirty & fsinfo > 0 DO
+$( LET b = getblk(fsinfo)
+   fsdirty := TRUE
+   IF b ~= 0 & g32(b, 0) = #X41615252 DO
+   $( p32(b, 488, -1)
+      p32(b, 492, -1)
+      putsec(fsinfo, b)
+   $)
+$)
+
+|| A free cluster, as the end of a chain after prev (0: a new chain); 0
+|| if the disc is full
+AND alloc(prev) = VALOF
+$( LET c = freehint
+   FOR n = 1 TO nclusters DO
+   $( IF c < 2 | c > nclusters + 1 DO c := 2
+      IF fatget(c) = 0 DO
+      $( fatput(c, eoc())
+         UNLESS prev = 0 DO fatput(prev, c)
+         freehint := c + 1
+         RESULTIS c
+      $)
+      c := c + 1
+   $)
+   result2 := error.discfull
+   RESULTIS 0
+$)
+
+AND freechain(c) BE UNTIL iseoc(c) DO
+$( LET n = fatget(c)
+   fatput(c, 0)
+   IF c < freehint DO freehint := c
+   c := n
+$)
+
+AND clussec(c) = datastart + (c - 2) * spc
+
+AND zeroclus(c) BE FOR i = 0 TO spc-1 DO writesec(clussec(c) + i, zerosec)
+
+AND freeclusters() = VALOF
+$( LET n = 0
+   FOR c = 2 TO nclusters + 1 DO IF fatget(c) = 0 DO n := n + 1
+   RESULTIS n
+$)
+
+|| Directories: scanning them
+
+AND startdir(it, dc) BE
+$( it!it.dc, it!it.idx, it!it.sec := dc, -1, 0
+   TEST dc = 0 & fattype ~= 32
+   THEN it!it.clus, it!it.abs := 0, rootstart
+   OR $( LET c = dc = 0 -> rootclus, dc
+         it!it.clus, it!it.abs := c, clussec(c)
+      $)
+   lfnnext := -1
+$)
+
+|| On to the next entry; FALSE at the end of the directory's space (it is
+|| left at its last entry, so a cluster added then is found next)
+AND nextent(it) = VALOF
+$( LET i = it!it.idx + 1
+   IF i < 16 DO $( it!it.idx := i; RESULTIS TRUE $)
+   TEST it!it.clus = 0
+   THEN $( IF it!it.sec + 1 >= rootsecs RESULTIS FALSE
+           it!it.sec, it!it.abs := it!it.sec + 1, it!it.abs + 1
+        $)
+   OR TEST it!it.sec + 1 < spc
+      THEN it!it.sec, it!it.abs := it!it.sec + 1, it!it.abs + 1
+      OR $( LET n = fatget(it!it.clus)
+            IF iseoc(n) RESULTIS FALSE
+            it!it.clus, it!it.sec, it!it.abs := n, 0, clussec(n)
+         $)
+   it!it.idx := 0
+   RESULTIS TRUE
+$)
+
+AND entkey(it) = it!it.abs * 16 + it!it.idx
+
+AND copyit(a, b) BE FOR i = 0 TO it.upb DO b!i := a!i
+
+|| Read the entry `it` is at: 0 the end of the directory, 1 an object
+|| (its name in name; lfnstart the key of its first entry), 2 anything
+|| else (free, part of a long name, a volume label, . or ..)
+AND readent(it, name) = VALOF
+$( LET b = getblk(it!it.abs)
+   LET o = it!it.idx * 32
+   LET c0, attr = ?, ?
+   IF b = 0 RESULTIS 0
+   c0, attr := b%o, b%(o + e.attr)
+   IF c0 = 0 RESULTIS 0
+   IF c0 = #XE5 DO $( lfnnext := -1; RESULTIS 2 $)
+   IF attr = a.lfn DO
+   $( LET ord = c0 & #X1F
+      UNLESS (c0 & #X40) = 0 DO          || the last part comes first
+      $( lfnlen, lfnchk, lfnnext := ord * 13, b%(o+13), ord
+         lfnstart := entkey(it)
+      $)
+      TEST ord >= 1 & ord = lfnnext & b%(o+13) = lfnchk & ord * 13 <= maxname + 13
+      THEN $( FOR i = 0 TO 12 DO
+                 lfnbuf!((ord - 1) * 13 + i + 1) := g16(b, o + lfnoffs!i)
+              lfnnext := ord - 1
+           $)
+      OR lfnnext := -1
+      RESULTIS 2
+   $)
+   IF (attr & a.vol) ~= 0 | c0 = '.' DO $( lfnnext := -1; RESULTIS 2 $)
+   TEST lfnnext = 0 & checksum(b, o) = lfnchk
+   THEN $( LET n = 0
+           FOR i = 1 TO lfnlen DO
+           $( LET ch = lfnbuf!i
+              IF ch = 0 | ch = #XFFFF | n >= maxname BREAK
+              n := n + 1
+              name%n := ch > 255 -> '?', ch
+           $)
+           name%0 := n
+        $)
+   OR $( shortname(b, o, name)
+         lfnstart := entkey(it)
+      $)
+   lfnnext := -1
+   RESULTIS 1
+$)
+
+AND checksum(b, o) = VALOF
+$( LET s = 0
+   FOR i = 0 TO 10 DO s := (((s & 1) << 7) + (s >> 1) + b%(o+i)) & 255
+   RESULTIS s
+$)
+
+|| The 8.3 name of the entry at b%o, lower case where its flags say so
+AND shortname(b, o, name) BE
+$( LET n = 0
+   LET nt = b%(o + e.ntres)
+   LET blen, elen = 8, 3
+   WHILE blen > 0 & b%(o + blen - 1) = '*S' DO blen := blen - 1
+   WHILE elen > 0 & b%(o + 7 + elen) = '*S' DO elen := elen - 1
+   FOR i = 0 TO blen-1 DO
+   $( LET ch = b%(o+i)
+      IF i = 0 & ch = #X05 DO ch := #XE5
+      n := n + 1
+      name%n := (nt & #X08) ~= 0 -> lower(ch), ch
+   $)
+   IF elen > 0 DO
+   $( n := n + 1
+      name%n := '.'
+      FOR i = 0 TO elen-1 DO
+      $( n := n + 1
+         name%n := (nt & #X10) ~= 0 -> lower(b%(o+8+i)), b%(o+8+i)
+      $)
+   $)
+   name%0 := n
+$)
+
+AND lower(ch) = 'A' <= ch <= 'Z' -> ch - 'A' + 'a', ch
+
+AND samename(a, b) = VALOF
+$( UNLESS a%0 = b%0 RESULTIS FALSE
+   FOR i = 1 TO a%0 DO UNLESS capitalch(a%i) = capitalch(b%i) RESULTIS FALSE
+   RESULTIS TRUE
+$)
+
+|| The first cluster of the directory with key k (0: the root)
+AND dirclus(k) = VALOF
+$( LET b = ?
+   IF k = 0 RESULTIS 0
+   b := getblk(k >> 4)
+   RESULTIS b = 0 -> 0, entclus(b, (k & 15) * 32)
+$)
+
+AND entclus(b, o) =
+   g16(b, o + e.cluslo) | (fattype = 32 -> g16(b, o + e.clushi) << 16, 0)
+
+AND setclus(b, o, c) BE
+$( p16(b, o + e.cluslo, c & #XFFFF)
+   p16(b, o + e.clushi, fattype = 32 -> (c >> 16) & #XFFFF, 0)
+$)
+
+AND isdir(k) = VALOF
+$( LET b = ?
+   IF k = 0 RESULTIS TRUE
+   b := getblk(k >> 4)
+   RESULTIS b ~= 0 & (b%((k & 15) * 32 + e.attr) & a.dir) ~= 0
+$)
+
+|| The key of `name` in the directory with key dk, or notfound (and
+|| lfnstart: the key of its first entry)
+AND lookup(dk, name) = VALOF
+$( LET it = VEC it.upb
+   LET n = VEC maxname / bytesperword
+   startdir(it, dirclus(dk))
+   WHILE nextent(it) DO
+   $( LET r = readent(it, n)
+      IF r = 0 BREAK
+      IF r = 1 & samename(n, name) RESULTIS entkey(it)
+   $)
+   result2 := error.objectnotfound
+   RESULTIS notfound
+$)
+
+AND emptydir(k) = VALOF
+$( LET it = VEC it.upb
+   LET n = VEC maxname / bytesperword
+   startdir(it, dirclus(k))
+   WHILE nextent(it) DO
+   $( LET r = readent(it, n)
+      IF r = 0 BREAK
+      IF r = 1 RESULTIS FALSE
+   $)
+   RESULTIS TRUE
+$)
+
+|| Parse a path: the key of the directory holding its last component
+|| (notfound if a directory on the way is missing); the component in
+|| `last` (empty: the directory itself)
+AND resolve(lockv, name, last) = VALOF
+$( LET dir = lockv = 0 -> 0, lockv!lock.key
+   LET p = 1
+   last%0 := 0
+   FOR i = 1 TO name%0 DO IF name%i = ':' DO
+   $( IF i = 1 DO dir := 0
+      p := i + 1
+      BREAK
+   $)
+   $( LET len = 0
+      WHILE p <= name%0 & name%p ~= '/' DO
+      $( IF len < maxname DO $( len := len + 1; last%len := name%p $)
+         p := p + 1
+      $)
+      last%0 := len
+      IF p > name%0 RESULTIS dir
+      p := p + 1
+      IF len = 0 LOOP
+      dir := lookup(dir, last)
+      IF dir = notfound | NOT isdir(dir) DO
+      $( result2 := error.dirnotfound
+         RESULTIS notfound
+      $)
+   $) REPEAT
+$)
+
+AND locate(lockv, name) = VALOF
+$( LET last = VEC maxname / bytesperword
+   LET dir = resolve(lockv, name, last)
+   IF dir = notfound RESULTIS notfound
+   IF last%0 = 0 RESULTIS dir
+   RESULTIS lookup(dir, last)
+$)
+
+AND newlock(key) = VALOF
+$( LET l = getvec(lock.upb)
+   IF l = 0 RESULTIS 0
+   l!lock.link, l!lock.key, l!lock.access, l!lock.task := 0, key, shared.lock, taskid
+   RESULTIS l
+$)
+
+|| Directories: new entries
+
+|| A name FAT can hold: not empty, . or .., nor with control characters
+|| or any of \ / : * ? " < > |
+AND validname(name) = VALOF
+$( IF name%0 = 0 | name%0 > maxname GOTO bad
+   IF name%1 = '.' & (name%0 = 1 | (name%0 = 2 & name%2 = '.')) GOTO bad
+   FOR i = 1 TO name%0 DO
+   $( LET ch = name%i
+      IF ch < 32 | ch = 92 | ch = ':' | ch = '**' | ch = '?' |
+         ch = 34 | ch = '<' | ch = '>' | ch = '|' GOTO bad     || 92 \, 34 "
+   $)
+   RESULTIS TRUE
+bad:
+   result2 := error.invalidcomponentname
+   RESULTIS FALSE
+$)
+
+AND shortch(ch) = 'A' <= ch <= 'Z' | '0' <= ch <= '9' | ch > 127 |
+   ch = '$' | ch = '%' | ch = '*'' | ch = '-' | ch = '_' | ch = '@' |
+   ch = '~' | ch = '`' | ch = '!' | ch = '(' | ch = ')' | ch = '{' |
+   ch = '}' | ch = '^' | ch = '#' | ch = '&'
+
+|| Is name an 8.3 name, each part in one case? If so, its 11 bytes in
+|| short, and its case flags in !ntv
+AND mkshort(name, short, ntv) = VALOF
+$( LET dot = 0
+   LET nt = 0
+   FOR i = 1 TO name%0 DO IF name%i = '.' DO
+   $( UNLESS dot = 0 RESULTIS FALSE
+      dot := i
+   $)
+   TEST dot = 0
+   THEN $( IF name%0 > 8 RESULTIS FALSE $)
+   OR $( IF dot = 1 | dot > 9 | name%0 - dot > 3 | dot = name%0 RESULTIS FALSE $)
+   FOR i = 0 TO 10 DO short%i := '*S'
+   FOR part = 0 TO 1 DO
+   $( LET from1 = part = 0 -> 1, dot + 1
+      LET upto = part = 0 -> (dot = 0 -> name%0, dot - 1), (dot = 0 -> 0, name%0)
+      LET hasup, haslow = FALSE, FALSE
+      FOR i = from1 TO upto DO
+      $( LET ch = name%i
+         LET up = capitalch(ch)
+         UNLESS shortch(up) RESULTIS FALSE
+         IF 'A' <= ch <= 'Z' DO hasup := TRUE
+         IF 'a' <= ch <= 'z' DO haslow := TRUE
+         short%((part = 0 -> 0, 8) + i - from1) := up
+      $)
+      IF hasup & haslow RESULTIS FALSE
+      IF haslow DO nt := nt | (part = 0 -> #X08, #X10)
+   $)
+   IF short%0 = #XE5 DO short%0 := #X05
+   !ntv := nt
+   RESULTIS TRUE
+$)
+
+|| A short alias for a long name: BASIS~N.EXT, not in directory dc
+AND mkalias(dc, name, short) = VALOF
+$( LET base = VEC 2
+   LET ext = VEC 1
+   LET blen, elen, dot = 0, 0, 0
+   FOR i = 1 TO name%0 DO IF name%i = '.' DO dot := i
+   FOR i = 1 TO (dot = 0 -> name%0, dot - 1) DO
+   $( LET ch = capitalch(name%i)
+      IF ch = '*S' | ch = '.' LOOP
+      IF blen < 8 DO $( base%blen := shortch(ch) -> ch, '_'; blen := blen + 1 $)
+   $)
+   UNLESS dot = 0 DO FOR i = dot + 1 TO name%0 DO
+   $( LET ch = capitalch(name%i)
+      IF ch = '*S' LOOP
+      IF elen < 3 DO $( ext%elen := shortch(ch) -> ch, '_'; elen := elen + 1 $)
+   $)
+   IF blen = 0 DO $( base%0 := '_'; blen := 1 $)
+   FOR n = 1 TO 99999 DO
+   $( LET digits = n < 10 -> 1, n < 100 -> 2, n < 1000 -> 3, n < 10000 -> 4, 5
+      LET keep = blen
+      LET v = n
+      IF keep > 7 - digits DO keep := 7 - digits
+      FOR i = 0 TO 10 DO short%i := '*S'
+      FOR i = 0 TO keep-1 DO short%i := base%i
+      short%keep := '~'
+      FOR i = digits TO 1 BY -1 DO
+      $( short%(keep + i) := '0' + v REM 10
+         v := v / 10
+      $)
+      FOR i = 0 TO elen-1 DO short%(8+i) := ext%i
+      IF short%0 = #XE5 DO short%0 := #X05
+      UNLESS shortexists(dc, short) RESULTIS TRUE
+   $)
+   result2 := error.objectexists
+   RESULTIS FALSE
+$)
+
+AND shortexists(dc, short) = VALOF
+$( LET it = VEC it.upb
+   startdir(it, dc)
+   WHILE nextent(it) DO
+   $( LET b = getblk(it!it.abs)
+      LET o = it!it.idx * 32
+      LET same = TRUE
+      IF b = 0 | b%o = 0 BREAK
+      IF b%o = #XE5 | b%(o + e.attr) = a.lfn LOOP
+      FOR i = 0 TO 10 UNLESS b%(o+i) = short%i DO $( same := FALSE; BREAK $)
+      IF same RESULTIS TRUE
+   $)
+   RESULTIS FALSE
+$)
+
+|| A new entry for `name` in the directory with key dk (long-name
+|| entries too, if it needs them), stamped now: its key, or notfound
+AND makeentry(dk, name, attr, clus, size) = VALOF
+$( LET dc = dirclus(dk)
+   LET short = VEC 2
+   LET nt = 0
+   LET nlfn = 0
+   LET it = VEC it.upb
+   LET first = VEC it.upb
+   LET run = 0
+   LET now = VEC 2
+   UNLESS mkshort(name, short, @nt) DO
+   $( UNLESS mkalias(dc, name, short) RESULTIS notfound
+      nlfn := (name%0 + 12) / 13
+   $)
+   || nlfn+1 free entries in a row; add clusters to the directory if need be
+   startdir(it, dc)
+   $( TEST nextent(it)
+      THEN $( LET b = getblk(it!it.abs)
+              LET c0 = b = 0 -> 1, b%(it!it.idx * 32)
+              TEST c0 = 0 | c0 = #XE5
+              THEN $( IF run = 0 DO copyit(it, first)
+                      run := run + 1
+                      IF run = nlfn + 1 BREAK
+                   $)
+              OR run := 0
+           $)
+      OR $( LET c = ?
+            IF it!it.clus = 0 DO
+            $( result2 := error.discfull   || a FAT12/16 root is full
+               RESULTIS notfound
+            $)
+            c := alloc(it!it.clus)
+            IF c = 0 RESULTIS notfound
+            zeroclus(c)
+         $)
+   $) REPEAT
+   || write them
+   copyit(first, it)
+   $( LET chk = 0
+      FOR i = 0 TO 10 DO chk := (((chk & 1) << 7) + (chk >> 1) + short%i) & 255
+      FOR ord = nlfn TO 1 BY -1 DO
+      $( LET b = getblk(it!it.abs)
+         LET o = it!it.idx * 32
+         FOR i = 0 TO 31 DO b%(o+i) := 0
+         b%o := ord = nlfn -> ord | #X40, ord
+         b%(o + e.attr) := a.lfn
+         b%(o + 13) := chk
+         FOR i = 0 TO 12 DO
+         $( LET p = (ord - 1) * 13 + i + 1
+            p16(b, o + lfnoffs!i,
+                p <= name%0 -> name%p, p = name%0 + 1 -> 0, #XFFFF)
+         $)
+         putsec(it!it.abs, b)
+         nextent(it)
+      $)
+   $)
+   $( LET b = getblk(it!it.abs)
+      LET o = it!it.idx * 32
+      LET d, t = ?, ?
+      datstamp(now)
+      d, t := fatdate(now!0), fattime(now!1, now!2)
+      FOR i = 0 TO 31 DO b%(o+i) := 0
+      FOR i = 0 TO 10 DO b%(o+i) := short%i
+      b%(o + e.attr) := attr
+      b%(o + e.ntres) := nt
+      p16(b, o + e.ctime, t)
+      p16(b, o + e.cdate, d)
+      p16(b, o + e.adate, d)
+      p16(b, o + e.mtime, t)
+      p16(b, o + e.mdate, d)
+      setclus(b, o, clus)
+      p32(b, o + e.size, size)
+      putsec(it!it.abs, b)
+   $)
+   RESULTIS entkey(it)
+$)
+
+|| Mark an object's entries free: from first (its long name's) to key,
+|| in directory dc
+AND delents(dc, first, key) BE
+$( LET it = VEC it.upb
+   LET marking = FALSE
+   startdir(it, dc)
+   WHILE nextent(it) DO
+   $( LET k = entkey(it)
+      IF k = first DO marking := TRUE
+      IF marking DO
+      $( LET b = getblk(it!it.abs)
+         UNLESS b = 0 DO $( b%(it!it.idx * 32) := #XE5; putsec(it!it.abs, b) $)
+      $)
+      IF k = key BREAK
+   $)
+$)
+
+|| Dates: TRIPOS's days since 1978 and minutes and ticks, FAT's dates
+|| and times
+
+AND leap(y) = y REM 4 = 0 & (y REM 100 ~= 0 | y REM 400 = 0)
+AND ylen(y) = leap(y) -> 366, 365
+AND mlen(m, y) = m = 2 -> (leap(y) -> 29, 28),
+                 m = 4 | m = 6 | m = 9 | m = 11 -> 30, 31
+
+AND fatdate(days) = VALOF
+$( LET y, m = 1978, 1
+   WHILE days >= ylen(y) DO $( days := days - ylen(y); y := y + 1 $)
+   WHILE days >= mlen(m, y) DO $( days := days - mlen(m, y); m := m + 1 $)
+   IF y < 1980 RESULTIS (1 << 5) | 1
+   RESULTIS ((y - 1980) << 9) | (m << 5) | (days + 1)
+$)
+
+AND fattime(mins, ticks) =
+   ((mins / 60) << 11) | ((mins REM 60) << 5) | ((ticks / tickspersecond) / 2)
+
+AND fromfat(d, t, v) BE
+$( LET y, m, days = 1980 + (d >> 9), (d >> 5) & 15, (d & 31) - 1
+   FOR yy = 1978 TO y - 1 DO days := days + ylen(yy)
+   FOR mm = 1 TO m - 1 DO days := days + mlen(mm, y)
+   IF days < 0 DO days := 0
+   v!0 := days
+   v!1 := (t >> 11) * 60 + ((t >> 5) & 63)
+   v!2 := (t & 31) * 2 * tickspersecond
+$)
+
+|| The packets
+
+AND handle(pkt) BE
+$( LET type = pkt!pkt.type
+   LET a1, a2, a3, a4 = pkt!pkt.arg1, pkt!pkt.arg2, pkt!pkt.arg3, pkt!pkt.arg4
+   LET res = FALSE
+   result2 := 0
+   IF type = action.startup | type = 0 | type = action.die DO
+   $( returnpkt(pkt, TRUE, 0)
+      RETURN
+   $)
+   UNLESS mounted DO
+   $( returnpkt(pkt, FALSE, error.device.not.mounted)
+      RETURN
+   $)
+   SWITCHON type INTO
+   $( DEFAULT:
+         result2 := error.actionnotknown
+         ENDCASE
+
+      CASE action.locateobject:
+      $( LET k = locate(a1, a2)
+         UNLESS k = notfound DO res := newlock(k)
+         ENDCASE
+      $)
+      CASE action.freelock:
+         freevec(a1)
+         res := TRUE
+         ENDCASE
+      CASE action.copydir:
+         res := newlock(a1 = 0 -> 0, a1!lock.key)
+         ENDCASE
+      CASE action.examineobject:
+         res := examine(a1 = 0 -> 0, a1!lock.key, a2)
+         ENDCASE
+      CASE action.examinenext:
+         res := examinenext(a1 = 0 -> 0, a1!lock.key, a2)
+         ENDCASE
+      CASE action.discinfo:
+         a1!discinfo.type := disctype.big
+         a1!discinfo.unit := 1
+         a1!discinfo.state := discstate.validated
+         a1!discinfo.space := nclusters * spc
+         a1!discinfo.used := (nclusters - freeclusters()) * spc
+         a1!discinfo.alloc := secbytes
+         res := TRUE
+         ENDCASE
+
+      CASE act.findinput:
+      CASE action.findinput:
+         res := findinput(a1, a2, a3)
+         ENDCASE
+      CASE act.findoutput:
+      CASE action.findoutput:
+         res := findoutput(a1, a2, a3)
+         ENDCASE
+      CASE action.read:
+      $( LET fcb = a1!scb.arg1
+         LET n = readbytes(fcb, a1!scb.buf, bufbytes)
+         a1!scb.pos, a1!scb.end := 0, n
+         res := n > 0
+         ENDCASE
+      $)
+      CASE action.write:
+      $( LET fcb = a1!scb.arg1
+         res := writebytes(fcb, a1!scb.buf, a1!scb.pos)
+         a1!scb.pos, a1!scb.end := 0, bufbytes
+         ENDCASE
+      $)
+      CASE 'R':
+         res := readbytes(a1, a2, a3 * bytesperword) / bytesperword
+         ENDCASE
+      CASE 'W':
+         res := writebytes(a1, a2, a3 * bytesperword)
+         ENDCASE
+      CASE action.closeinput:
+         freevec(a1!fcb.buf)
+         freevec(a1)
+         res := TRUE
+         ENDCASE
+      CASE action.closeoutput:
+         res := closeoutput(a1)
+         ENDCASE
+
+      CASE action.deleteobject:
+         res := delete(a1, a2)
+         ENDCASE
+      CASE action.renameobject:
+         res := rename(a1, a2, a3, a4)
+         ENDCASE
+      CASE action.createdir:
+         res := createdir(a1, a2)
+         ENDCASE
+   $)
+   returnpkt(pkt, res, result2)
+$)
+
+|| examine: the TRIPOS info vector. The root is "FAT0"; an object's long
+|| name is read back from the entries before it (if they're in the same
+|| cluster: else its short name)
+AND examine(k, info) = VALOF
+$( LET name = VEC maxname / bytesperword
+   IF k = 0 DO
+   $( FOR i = 0 TO info.upb DO info!i := 0
+      info!info.dtype := st.root
+      info!info.type := st.root
+      $( LET s = "FAT0"
+         FOR i = 0 TO s%0 DO (info + info.name)%i := s%i
+      $)
+      RESULTIS TRUE
+   $)
+   entryname(k, name)
+   RESULTIS fillinfo(k, name, info)
+$)
+
+AND fillinfo(k, name, info) = VALOF
+$( LET b = getblk(k >> 4)
+   LET o = (k & 15) * 32
+   LET n = name%0
+   IF b = 0 RESULTIS FALSE
+   info!info.key := k
+   info!info.dtype := (b%(o + e.attr) & a.dir) ~= 0 -> st.userdir, st.file
+   info!info.type := info!info.dtype
+   IF n > infoname DO n := infoname
+   FOR i = 1 TO n DO (info + info.name)%i := name%i
+   (info + info.name)%0 := n
+   info!info.size := info!info.dtype = st.file -> g32(b, o + e.size), 0
+   info!(info.size+1) := (info!info.size + secbytes - 1) / secbytes
+   fromfat(g16(b, o + e.mdate), g16(b, o + e.mtime), info + info.date)
+   (info + info.comment)%0 := 0
+   RESULTIS TRUE
+$)
+
+|| The name of the entry with key k, its long name going back from it
+AND entryname(k, name) BE
+$( LET sec, idx = k >> 4, k & 15
+   LET b = getblk(sec)
+   LET o = idx * 32
+   LET chk, n, ord, done = ?, 0, 1, FALSE
+   IF b = 0 DO $( name%0 := 0; RETURN $)
+   chk := checksum(b, o)
+   shortname(b, o, name)
+   $( LET lb, lo = ?, ?
+      TEST idx > 0
+      THEN idx := idx - 1
+      OR $( || the sector before: the same directory if it's in the
+            || root's region, or in the same cluster
+            TEST sec > rootstart & sec < datastart
+            THEN sec := sec - 1
+            OR TEST sec >= datastart & (sec - datastart) REM spc ~= 0
+               THEN sec := sec - 1
+               OR RETURN
+            idx := 15
+         $)
+      lb := getblk(sec)
+      lo := idx * 32
+      IF lb = 0 | lb%(lo + e.attr) ~= a.lfn | lb%(lo + 13) ~= chk |
+         (lb%lo & #X1F) ~= ord RETURN
+      FOR i = 0 TO 12 DO lfnbuf!((ord - 1) * 13 + i + 1) := g16(lb, lo + lfnoffs!i)
+      IF (lb%lo & #X40) ~= 0 BREAK
+      ord := ord + 1
+      IF ord * 13 > maxname RETURN
+   $) REPEAT
+   FOR i = 1 TO ord * 13 DO
+   $( LET ch = lfnbuf!i
+      IF ch = 0 | ch = #XFFFF | n >= maxname BREAK
+      n := n + 1
+      name%n := ch > 255 -> '?', ch
+   $)
+   name%0 := n
+$)
+
+|| examinenext: the object after the one in info (the first, if info
+|| holds the directory itself)
+AND examinenext(dk, info) = VALOF
+$( LET prev = info!info.key
+   LET seen = prev = dk
+   LET it = VEC it.upb
+   LET n = VEC maxname / bytesperword
+   startdir(it, dirclus(dk))
+   WHILE nextent(it) DO
+   $( LET r = readent(it, n)
+      IF r = 0 BREAK
+      IF r = 1 DO
+      $( IF seen RESULTIS fillinfo(entkey(it), n, info)
+         IF entkey(it) = prev DO seen := TRUE
+      $)
+   $)
+   result2 := error.nomoreentries
+   RESULTIS FALSE
+$)
+
+|| Streams (as sbc3-fh's)
+
+AND fh.replenish(scb) =
+    sendpkt(notinuse, ABS (scb!scb.type), action.read, 0, 0, scb)
+
+AND fh.deplete(scb) =
+    sendpkt(notinuse, ABS (scb!scb.type), action.write, 0, 0, scb)
+
+AND fh.endout(scb) = VALOF
+$( LET task = ABS (scb!scb.type)
+   IF scb!scb.pos > 0 DO
+      sendpkt(notinuse, task, action.write, 0, 0, scb)
+   RESULTIS sendpkt(notinuse, task, action.closeoutput, 0, 0, scb!scb.arg1)
+$)
+
+AND newfcb(k) = VALOF
+$( LET fcb = getvec(fcb.upb)
+   IF fcb = 0 RESULTIS 0
+   FOR i = 0 TO fcb.upb DO fcb!i := 0
+   fcb!fcb.key := k
+   fcb!fcb.buf := getvec(bufbytes / bytesperword)
+   RESULTIS fcb
+$)
+
+AND findinput(scb, lockv, name) = VALOF
+$( LET k = locate(lockv, name)
+   LET fcb, b, o = ?, ?, ?
+   IF k = notfound RESULTIS FALSE
+   IF isdir(k) DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+   b := getblk(k >> 4)
+   o := (k & 15) * 32
+   IF b = 0 RESULTIS FALSE
+   fcb := newfcb(k)
+   fcb!fcb.first := entclus(b, o)
+   fcb!fcb.size := g32(b, o + e.size)
+   fcb!fcb.clus := fcb!fcb.first
+   scb!scb.buf := fcb!fcb.buf
+   scb!scb.pos, scb!scb.end := 0, 0
+   scb!scb.func1 := fh.replenish
+   scb!scb.arg1 := fcb
+   RESULTIS TRUE
+$)
+
+|| Copy up to n bytes from the file's position to v%0...; how many
+AND readbytes(fcb, v, n) = VALOF
+$( LET done = 0
+   LET cbytes = spc * secbytes
+   WHILE done < n & fcb!fcb.pos < fcb!fcb.size DO
+   $( LET pos = fcb!fcb.pos
+      LET ci, off = pos / cbytes, pos REM cbytes
+      LET so = off REM secbytes
+      LET len = secbytes - so
+      LET b = ?
+      IF ci < fcb!fcb.cidx DO fcb!fcb.clus, fcb!fcb.cidx := fcb!fcb.first, 0
+      WHILE fcb!fcb.cidx < ci & NOT iseoc(fcb!fcb.clus) DO
+         fcb!fcb.clus, fcb!fcb.cidx := fatget(fcb!fcb.clus), fcb!fcb.cidx + 1
+      IF iseoc(fcb!fcb.clus) BREAK
+      b := getblk(clussec(fcb!fcb.clus) + off / secbytes)
+      IF b = 0 BREAK
+      IF len > n - done DO len := n - done
+      IF len > fcb!fcb.size - pos DO len := fcb!fcb.size - pos
+      FOR i = 0 TO len-1 DO v%(done+i) := b%(so+i)
+      done := done + len
+      fcb!fcb.pos := pos + len
+   $)
+   RESULTIS done
+$)
+
+|| Open for output: a new file, or an old one emptied
+AND findoutput(scb, lockv, name) = VALOF
+$( LET last = VEC maxname / bytesperword
+   LET dir = resolve(lockv, name, last)
+   LET k, fcb = ?, ?
+   IF dir = notfound RESULTIS FALSE
+   IF last%0 = 0 DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+   UNLESS validname(last) RESULTIS FALSE
+   k := lookup(dir, last)
+   TEST k ~= notfound
+   THEN $( LET b = getblk(k >> 4)
+           LET o = (k & 15) * 32
+           LET c = ?
+           IF isdir(k) DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+           b := getblk(k >> 4)
+           IF b = 0 RESULTIS FALSE
+           c := entclus(b, o)
+           setclus(b, o, 0)
+           p32(b, o + e.size, 0)
+           putsec(k >> 4, b)
+           UNLESS c = 0 DO freechain(c)
+        $)
+   OR $( k := makeentry(dir, last, a.arch, 0, 0)
+         IF k = notfound RESULTIS FALSE
+      $)
+   fcb := newfcb(k)
+   fcb!fcb.output := TRUE
+   fcb!fcb.cur := getvec(secupb)
+   fcb!fcb.cursec := -1
+   scb!scb.buf := fcb!fcb.buf
+   scb!scb.pos, scb!scb.end := 0, bufbytes
+   scb!scb.func2 := fh.deplete
+   scb!scb.func3 := fh.endout
+   scb!scb.arg1 := fcb
+   RESULTIS TRUE
+$)
+
+|| Append n bytes from v%0...: a new cluster at each cluster's start, a
+|| sector written as it fills
+AND writebytes(fcb, v, n) = VALOF
+$( LET done = 0
+   LET cbytes = spc * secbytes
+   WHILE done < n DO
+   $( LET pos = fcb!fcb.size
+      LET off = pos REM cbytes
+      LET so = off REM secbytes
+      LET len = secbytes - so
+      LET cur = fcb!fcb.cur
+      IF off = 0 DO
+      $( LET c = alloc(fcb!fcb.last)
+         IF c = 0 RESULTIS FALSE
+         IF fcb!fcb.first = 0 DO fcb!fcb.first := c
+         fcb!fcb.last := c
+      $)
+      IF so = 0 DO
+      $( fcb!fcb.cursec := clussec(fcb!fcb.last) + off / secbytes
+         FOR i = 0 TO secupb DO cur!i := 0
+      $)
+      IF len > n - done DO len := n - done
+      FOR i = 0 TO len-1 DO cur%(so+i) := v%(done+i)
+      fcb!fcb.size := pos + len
+      done := done + len
+      IF so + len = secbytes DO
+         UNLESS writesec(fcb!fcb.cursec, cur) RESULTIS FALSE
+   $)
+   RESULTIS TRUE
+$)
+
+|| Close an output file: the last sector, then its entry
+AND closeoutput(fcb) = VALOF
+$( LET ok = TRUE
+   LET k = fcb!fcb.key
+   IF fcb!fcb.size REM secbytes ~= 0 DO
+      ok := writesec(fcb!fcb.cursec, fcb!fcb.cur)
+   $( LET b = getblk(k >> 4)
+      LET o = (k & 15) * 32
+      LET now = VEC 2
+      TEST b = 0
+      THEN ok := FALSE
+      OR $( datstamp(now)
+            setclus(b, o, fcb!fcb.first)
+            p32(b, o + e.size, fcb!fcb.size)
+            p16(b, o + e.mtime, fattime(now!1, now!2))
+            p16(b, o + e.mdate, fatdate(now!0))
+            p16(b, o + e.adate, fatdate(now!0))
+            b%(o + e.attr) := b%(o + e.attr) | a.arch
+            UNLESS putsec(k >> 4, b) DO ok := FALSE
+         $)
+   $)
+   freevec(fcb!fcb.buf)
+   freevec(fcb!fcb.cur)
+   freevec(fcb)
+   RESULTIS ok
+$)
+
+AND delete(lockv, name) = VALOF
+$( LET last = VEC maxname / bytesperword
+   LET dir = resolve(lockv, name, last)
+   LET k, first, c = ?, ?, ?
+   IF dir = notfound RESULTIS FALSE
+   IF last%0 = 0 DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+   k := lookup(dir, last)
+   IF k = notfound RESULTIS FALSE
+   first := lfnstart
+   IF isdir(k) & NOT emptydir(k) DO
+   $( result2 := error.directorynotempty
+      RESULTIS FALSE
+   $)
+   c := dirclus(k)
+   delents(dirclus(dir), first, k)
+   UNLESS c = 0 DO freechain(c)
+   RESULTIS TRUE
+$)
+
+AND createdir(lockv, name) = VALOF
+$( LET last = VEC maxname / bytesperword
+   LET dir = resolve(lockv, name, last)
+   LET k, c = ?, ?
+   IF dir = notfound RESULTIS FALSE
+   IF last%0 = 0 | lookup(dir, last) ~= notfound DO
+   $( result2 := error.objectexists
+      RESULTIS FALSE
+   $)
+   UNLESS validname(last) RESULTIS FALSE
+   c := alloc(0)
+   IF c = 0 RESULTIS FALSE
+   zeroclus(c)
+   k := makeentry(dir, last, a.dir, c, 0)
+   IF k = notfound DO $( freechain(c); RESULTIS FALSE $)
+   || . and .. (whose cluster is 0 for the root)
+   $( LET kb = getblk(k >> 4)
+      LET ko = (k & 15) * 32
+      LET s = clussec(c)
+      LET b = ?
+      LET t, d = g16(kb, ko + e.mtime), g16(kb, ko + e.mdate)
+      LET parent = dirclus(dir)
+      b := getblk(s)
+      FOR e = 0 TO 1 DO
+      $( LET o = e * 32
+         FOR i = 0 TO 10 DO b%(o+i) := '*S'
+         b%o := '.'
+         IF e = 1 DO b%(o+1) := '.'
+         b%(o + e.attr) := a.dir
+         p16(b, o + e.ctime, t)
+         p16(b, o + e.cdate, d)
+         p16(b, o + e.adate, d)
+         p16(b, o + e.mtime, t)
+         p16(b, o + e.mdate, d)
+         setclus(b, o, e = 0 -> c, parent)
+      $)
+      putsec(s, b)
+   $)
+   RESULTIS newlock(k)
+$)
+
+|| Rename: a new entry (with the old one's cluster, size, attributes and
+|| dates), then the old one's entries freed. A directory moved to another
+|| directory has its .. changed.
+AND rename(fromlock, fromname, tolock, toname) = VALOF
+$( LET fname = VEC maxname / bytesperword
+   LET tname = VEC maxname / bytesperword
+   LET fdir = resolve(fromlock, fromname, fname)
+   LET tdir = resolve(tolock, toname, tname)
+   LET k, first, nk, attr, clus, size, ct, cd, mt, md = ?,?,?,?,?,?,?,?,?,?
+   IF fdir = notfound | tdir = notfound RESULTIS FALSE
+   IF fname%0 = 0 | tname%0 = 0 DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+   UNLESS validname(tname) RESULTIS FALSE
+   k := lookup(fdir, fname)
+   IF k = notfound RESULTIS FALSE
+   first := lfnstart
+   $( LET b = getblk(k >> 4)
+      LET o = (k & 15) * 32
+      IF b = 0 RESULTIS FALSE
+      attr, clus, size := b%(o + e.attr), entclus(b, o), g32(b, o + e.size)
+      ct, cd := g16(b, o + e.ctime), g16(b, o + e.cdate)
+      mt, md := g16(b, o + e.mtime), g16(b, o + e.mdate)
+   $)
+   TEST fdir = tdir & samename(fname, tname)
+   THEN delents(dirclus(fdir), first, k)          || a change of case
+   OR $( UNLESS lookup(tdir, tname) = notfound DO
+         $( result2 := error.objectexists
+            RESULTIS FALSE
+         $)
+         IF (attr & a.dir) ~= 0 & isinside(tdir, k) DO
+         $( result2 := error.objectwrongtype     || into itself
+            RESULTIS FALSE
+         $)
+      $)
+   nk := makeentry(tdir, tname, attr, clus, size)
+   IF nk = notfound RESULTIS FALSE
+   $( LET b = getblk(nk >> 4)
+      LET o = (nk & 15) * 32
+      p16(b, o + e.ctime, ct)
+      p16(b, o + e.cdate, cd)
+      p16(b, o + e.mtime, mt)
+      p16(b, o + e.mdate, md)
+      putsec(nk >> 4, b)
+   $)
+   UNLESS fdir = tdir & samename(fname, tname) DO
+      delents(dirclus(fdir), first, k)
+   IF (attr & a.dir) ~= 0 & fdir ~= tdir & clus ~= 0 DO
+   $( LET s = clussec(clus)
+      LET b = getblk(s)
+      UNLESS b = 0 DO $( setclus(b, 32, dirclus(tdir)); putsec(s, b) $)
+   $)
+   RESULTIS TRUE
+$)
+
+|| Is directory d (a key) k, or inside it? Up the .. entries from d
+AND isinside(d, k) = VALOF
+$( LET kc = dirclus(k)
+   LET c = dirclus(d)
+   FOR n = 1 TO 1000 DO
+   $( IF c = kc RESULTIS TRUE
+      IF c = 0 RESULTIS FALSE
+      $( LET b = getblk(clussec(c))
+         IF b = 0 RESULTIS FALSE
+         c := entclus(b, 32)
+      $)
+   $)
+   RESULTIS FALSE
+$)

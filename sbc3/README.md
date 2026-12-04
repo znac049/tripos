@@ -157,6 +157,29 @@ and the free-block bitmap in store. Writing a file replaces any old one.
 
 `kernel/ex` is a disc `EX` (the archive's needs the Cambridge fileserver).
 
+**FAT0:** Task 5 (`kernel/sbc3-fat`) is a file handler for the card's
+first FAT partition (MBR types `$01 $04 $06 $0B $0C $0E`), on the
+kernel's disc device -6; cli-init assigns it `FAT0:`. FAT12, FAT16 and
+FAT32, with long names (VFAT) read and written, so TRIPOS, Mega-DOS and
+Linux can all share it.
+
+- Names are separated by `/` (FAT names have dots in them):
+  `type fat0:bin/readme.txt`, `ex "fat0:Sub Dir"`; quote names with
+  spaces. Names match without regard to case.
+- A new name that is a valid 8.3 name with each part in one case gets a
+  short entry only (lower case with the flags Linux and Windows use);
+  anything else gets long-name entries and an alias (`NAME~1.EXT`).
+- Everything the TRIPOS disc's handler does: read, write (a file written
+  replaces an old one), `ex`, `createdir`, `rename` (also into another
+  directory, and changes of case), `delete` (of an empty directory too).
+- A sector cache, written through: nothing is held back once a command
+  has finished. On FAT32, FSInfo's free count is set to "unknown" when
+  TRIPOS first changes the FAT, as Linux expects.
+- Under qemu it's the file `fat.disc`. stage3.sh tests FAT12, FAT16 and
+  FAT32 images made by `mkfs.vfat` and filled by `mtools`, and checks
+  what TRIPOS wrote with `fsck.fat` and `mtools` (dosfstools and mtools
+  are needed; without them the test is skipped).
+
 **Booting from a file.** stage3.sh also makes `work/stage3/tripos`: the
 same image as `tripos3.srec`, as an ELF program (`kernel/mkelf.py`: one
 segment at `$40000`, entered at its first byte), which Mega-DOS runs as
@@ -273,7 +296,7 @@ TRIPOS clean.
 - `kernel/`: `klib68k.asm` (stage 1), `tripos68k.asm` (stages 2 and 3),
   `vasm2gas.py`, `mksrec.py`, and the BCPL: `stage1test`, `stage2test`,
   `nofs-handler`, `stage2-cli-init`, `sbc3-cli-init`, `sbc3-fh`, `ex`,
-  `memtest`, `sbc3-debug`, `debugtest`.
+  `memtest`, `sbc3-debug`, `debugtest`, `sbc3-fat`.
 - `disc/tripdisc.py`: makes and reads TRIPOS discs on the host
   (`create IMG BLOCKS [NAME]`, `mkdir`, `put`, `get`, `list`, `check`).
 - `tripobj.py`: checks a TRIPOS object file (`check OBJ`), or assembles
