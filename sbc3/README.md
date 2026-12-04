@@ -7,6 +7,11 @@ devices, then the CompactFlash disc and a file handler), and the host
 disc tool. `tripos-port-handoff.md` has the history and the state of
 play. Generated files go in `work/`.
 
+From the top of the TRIPOS tree, `make` runs every step below and leaves
+the boot image and the disc image in `work/stage3/` (`make help` lists
+the targets; `CINTCODE=`, `SBC3_BCPL=` and `DISC_BLOCKS=` set the paths
+and the disc size). The scripts can also be run by hand, as follows.
+
 ## TRIPOS -> 2019 Cintcode BCPL: converter and build harness
 
 Front-end check for the TRIPOS port to the SBC3: converts the Cambridge
