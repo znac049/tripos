@@ -11,6 +11,13 @@
 # If qemu-m68k and the GNU m68k binutils are installed, Linux versions
 # are built and run under qemu first, with test input.
 set -u
+# The qemu tests: QEMU=no skips them. qemu-m68k runs with -B (guest
+# base) QEMU_GUEST_BASE, default 0x100000000, because the LINUX layer
+# maps memory at guest address 0, which an ordinary user can't map at
+# host address 0 (vm.mmap_min_addr). If TRIPOS can't start under qemu
+# at all, the test is skipped with a warning; if it runs and fails, the
+# build stops.
+QEMURUN="qemu-m68k -cpu m68030 -B ${QEMU_GUEST_BASE:-0x100000000}"
 HERE=$(cd "$(dirname "$0")" && pwd)
 C=${1:-$HOME/src/Cintpos/ATTIC/BCPL/cintcode}
 W=$HERE/work
@@ -21,7 +28,7 @@ TOOLS=$W/tripos/tools
 if command -v vasmm68k_mot >/dev/null; then ASM=vasm; else ASM=gas; fi
 GAS="m68k-linux-gnu-as -m68030 --register-prefix-optional"
 HAVEQEMU=no
-command -v qemu-m68k >/dev/null && command -v m68k-linux-gnu-as >/dev/null && HAVEQEMU=yes
+[ "${QEMU:-yes}" != no ] && command -v qemu-m68k >/dev/null && command -v m68k-linux-gnu-as >/dev/null && HAVEQEMU=yes
 
 rm -rf "$O"; mkdir -p "$O"
 cp "$HERE/kernel/tripos68k.asm" "$O/"
@@ -102,14 +109,25 @@ build() {   # $1 = image name, $2 = LINUX or BARE
     fi )
 }
 
+qemu_starts() {   # $1 = a LINUX image (run in $O): does TRIPOS start under qemu?
+  ( cd "$O" && echo | timeout 60 $QEMURUN "$1" > /dev/null 2> qemu-start.log )
+  [ $? -ne 3 ] && return 0
+  echo "WARNING: TRIPOS can't start under qemu, so its qemu test is skipped:"
+  cat "$O/qemu-start.log"
+  return 1
+}
+
 if [ $HAVEQEMU = yes ]; then
   build tripos2-test LINUX || exit 1
   build tripos2-cli LINUX || exit 1
+  qemu_starts ./tripos2-test-LINUX || HAVEQEMU=no
+fi
+if [ $HAVEQEMU = yes ]; then
   echo "--- tripos2-test under qemu (68030):"
-  printf 'hello there\n' | timeout 60 qemu-m68k -cpu m68030 "$O/tripos2-test-LINUX" | tee "$O/qemu-test.log"
+  printf 'hello there\n' | timeout 60 $QEMURUN "$O/tripos2-test-LINUX" | tee "$O/qemu-test.log"
   grep -q ' 0 failed' "$O/qemu-test.log" || { echo "the stage 2 test failed under qemu"; exit 1; }
   echo "--- tripos2-cli under qemu (68030):"
-  printf 'echo hello\nversion\n' | timeout 60 qemu-m68k -cpu m68030 "$O/tripos2-cli-LINUX" | tee "$O/qemu-cli.log"
+  printf 'echo hello\nversion\n' | timeout 60 $QEMURUN "$O/tripos2-cli-LINUX" | tee "$O/qemu-cli.log"
   grep -q "Can't load" "$O/qemu-cli.log" || { echo "the CLI didn't run under qemu"; exit 1; }
 fi
 

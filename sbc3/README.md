@@ -12,6 +12,16 @@ the boot image and the disc image in `work/stage3/` (`make help` lists
 the targets; `CINTCODE=`, `SBC3_BCPL=` and `DISC_BLOCKS=` set the paths
 and the disc size). The scripts can also be run by hand, as follows.
 
+**qemu.** When qemu-m68k and the GNU m68k binutils are installed, each
+stage is tested under qemu before its board image is made. The kernel's
+LINUX layer maps memory at address 0, as on the board, and Linux only
+lets root map below `vm.mmap_min_addr` (65536 on Ubuntu), so the scripts
+run qemu-m68k with `-B 0x100000000`, which moves the guest's addresses
+up in the host. `QEMU_GUEST_BASE=` changes that, and `QEMU=no` skips
+the qemu tests. If TRIPOS can't start under qemu at all, the test is
+skipped with a warning and the board images are still made; if it runs
+and fails, the build stops.
+
 ## TRIPOS -> 2019 Cintcode BCPL: converter and build harness
 
 Front-end check for the TRIPOS port to the SBC3: converts the Cambridge

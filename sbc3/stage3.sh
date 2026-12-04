@@ -13,6 +13,13 @@
 # If qemu-m68k and the GNU m68k binutils are installed, a Linux version
 # runs first under qemu, on a disc file, with a short session as input.
 set -u
+# The qemu tests: QEMU=no skips them. qemu-m68k runs with -B (guest
+# base) QEMU_GUEST_BASE, default 0x100000000, because the LINUX layer
+# maps memory at guest address 0, which an ordinary user can't map at
+# host address 0 (vm.mmap_min_addr). If TRIPOS can't start under qemu
+# at all, the test is skipped with a warning; if it runs and fails, the
+# build stops.
+QEMURUN="qemu-m68k -cpu m68030 -B ${QEMU_GUEST_BASE:-0x100000000}"
 HERE=$(cd "$(dirname "$0")" && pwd)
 C=${1:-$HOME/src/Cintpos/ATTIC/BCPL/cintcode}
 BLOCKS=${2:-65536}
@@ -25,7 +32,7 @@ DISC="python3 -I $HERE/disc/tripdisc.py"
 if command -v vasmm68k_mot >/dev/null; then ASM=vasm; else ASM=gas; fi
 GAS="m68k-linux-gnu-as -m68030 --register-prefix-optional"
 HAVEQEMU=no
-command -v qemu-m68k >/dev/null && command -v m68k-linux-gnu-as >/dev/null && HAVEQEMU=yes
+[ "${QEMU:-yes}" != no ] && command -v qemu-m68k >/dev/null && command -v m68k-linux-gnu-as >/dev/null && HAVEQEMU=yes
 
 rm -rf "$O"; mkdir -p "$O"
 cp "$HERE/kernel/tripos68k.asm" "$O/"
@@ -116,12 +123,23 @@ mkdisc() {  # $1 = file, $2 = blocks
   $DISC check "$1"
 }
 
+qemu_starts() {   # $1 = a LINUX image (run in $O): does TRIPOS start under qemu?
+  ( cd "$O" && echo | timeout 60 $QEMURUN "$1" > /dev/null 2> qemu-start.log )
+  [ $? -ne 3 ] && return 0
+  echo "WARNING: TRIPOS can't start under qemu, so its qemu test is skipped:"
+  cat "$O/qemu-start.log"
+  return 1
+}
+
 if [ $HAVEQEMU = yes ]; then
   build LINUX || exit 1
   mkdisc "$O/tripos.disc" 16384 > /dev/null || exit 1
+  qemu_starts ./tripos3-LINUX || HAVEQEMU=no
+fi
+if [ $HAVEQEMU = yes ]; then
   echo "--- tripos3 under qemu (68030):"
   ( cd "$O" && printf 'ex\nex c\ntype s.initial-commands\ntype s.initial-commands to t.greeting\ntype t.greeting\ncopy c.edit to t.e2\nrename t.e2 as t.e3\ncreatedir t.sub\nex t\ndelete t.greeting\ndelete t.e3\ndelete t.sub\nex t\nmemtest\nnonesuch\n' |
-    timeout 120 qemu-m68k -cpu m68030 ./tripos3-LINUX ) | tee "$O/qemu.log" | grep -v '^  [A-Za-z0-9-]* *[0-9]*$'
+    timeout 120 $QEMURUN ./tripos3-LINUX ) | tee "$O/qemu.log" | grep -v '^  [A-Za-z0-9-]* *[0-9]*$'
   grep -q "Welcome to TRIPOS" "$O/qemu.log" || { echo "TRIPOS didn't run its initial commands"; exit 1; }
   $DISC check "$O/tripos.disc" || exit 1
 fi

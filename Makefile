@@ -14,6 +14,9 @@
 CINTCODE    ?= $(HOME)/src/Cintpos/ATTIC/BCPL/cintcode
 SBC3_BCPL   ?= $(HOME)/src/mega-micros/src/diskimages/src/bcpl
 DISC_BLOCKS ?= 65536
+# QEMU=no skips the qemu tests; QEMU_GUEST_BASE is qemu-m68k's -B
+# (default 0x100000000; see sbc3/README.md)
+export QEMU QEMU_GUEST_BASE
 
 P   := sbc3
 W   := $(P)/work
@@ -46,6 +49,8 @@ help:
 	@echo "  CINTCODE=$(CINTCODE)"
 	@echo "  SBC3_BCPL=$(SBC3_BCPL)"
 	@echo "  DISC_BLOCKS=$(DISC_BLOCKS)"
+	@echo "  QEMU=no         skip the qemu tests"
+	@echo "  QEMU_GUEST_BASE=...  qemu-m68k's -B (default 0x100000000)"
 	@echo
 	@echo "Packaging this archive (the original targets):"
 	@echo "make archive  Construct the files: archive.tgz and archive.zip"

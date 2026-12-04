@@ -405,10 +405,21 @@ boot_linux:
         move.l  #LINUXSTORE,d0
         move.l  #LOWMEM,d1
         bra     boot_common
-lx_nomem:
+lx_nomem:                               ; (d0 = -errno)
+        moveq   #SYS_WRITE,d0
+        moveq   #2,d1
+        lea     (msg_lxmap,pc),a0
+        move.l  a0,d2
+        moveq   #msg_lxmap_end-msg_lxmap,d3
+        trap    #0
         moveq   #SYS_EXIT,d0
         moveq   #3,d1
         trap    #0
+msg_lxmap:
+        dc.b    "TRIPOS (qemu): can't map memory at address 0. Run qemu-m68k with"
+        dc.b    " -B 0x100000000 (or as root): see sbc3/README.md",10
+msg_lxmap_end:
+        cnop    0,4
         else
 boot_bare:
         move.l  d0,d1                   ; the store: after the image ...

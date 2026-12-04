@@ -138,6 +138,12 @@ Work items:
 
 Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on top of the Mega-DOS cintsys port, which would have avoided the FH3 gap. The choice is bare metal, so the file handler has to be written (item 6).
 
+## qemu as an ordinary user (4 Dec 2026)
+
+- `make` stopped at the stage 3 qemu test on Bob's machine: the LINUX layer's mmap at guest 0 failed with EPERM. qemu 8.2 maps a 32-bit guest at host address = guest address, and only root may map below vm.mmap_min_addr (65536 on Ubuntu); the sessions here ran as root, so it never showed.
+- Fix: the stage scripts run `qemu-m68k -cpu m68030 -B ${QEMU_GUEST_BASE:-0x100000000}`; the LINUX layer prints why if it can't map memory (and exits 3); stage2.sh/stage3.sh skip their qemu test with a warning when TRIPOS can't start (exit 3), so the board images are still made; `QEMU=no` skips the qemu tests. The Makefile exports QEMU and QEMU_GUEST_BASE.
+- Checked as a non-root user with mmap_min_addr 65536: stages 2 and 3 pass; QEMU_GUEST_BASE=0 gives the warning and still builds; QEMU=no builds.
+
 ## RAM bank 1 (4 Dec 2026)
 
 - The prologue asks BIOS_RAM_BANK for bank 1 too (`bios_bank1`: base, size; size 0 if not fitted, failed its test, or the Mega-DOS is too old to know). The BIOS writes into the image before it's copied down, so boot_common reads it from there.
