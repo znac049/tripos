@@ -1,0 +1,218 @@
+# TRIPOS on the SBC3
+
+The port of TRIPOS to the Mega Micros SBC3 (68030): a converter that
+brings the TRIPOS BCPL sources to the 2019 Cintcode BCPL dialect, a
+68030 object pipeline, the kernel (stages 1 to 3: BLIB, tasks and
+devices, then the CompactFlash disc and a file handler), and the host
+disc tool. `tripos-port-handoff.md` has the history and the state of
+play. Generated files go in `work/`.
+
+## TRIPOS -> 2019 Cintcode BCPL: converter and build harness
+
+Front-end check for the TRIPOS port to the SBC3: converts the Cambridge
+TRIPOS BCPL sources to the dialect of Martin Richards' 3 Jan 2019 compiler
+and compiles every module to Cintcode, so that dialect problems show up
+before any 68030 code generation.
+
+## Use
+
+```
+./build.sh [TRIPOS_DIR] [CINTCODE_DIR]
+#   TRIPOS_DIR   the TRIPOS tree (default: the one this directory is in)
+#   CINTCODE_DIR built 2019 cintsys tree (bin/cintsys, cin/, g/)
+```
+
+It copies the TRIPOS tree, applies `patches/*.patch`, converts headers and
+sources into `work/`, compiles each module, and writes
+`work/summary.txt` and per-module logs in `work/log/`.
+
+Current result:
+
+| set | source dir | ok | failed | Cambridge-only | not BCPL |
+|---|---|---|---|---|---|
+| sys | `lsi4-root/sys/bcpl` | 49 | 0 | 7 | 1 |
+| c   | `lsi4-root/com/bcpl` | 108 | 0 | 18 | 1 |
+
+Each header in `g/` and `lsi4-root/g/` also compiles on its own (after
+LIBHDR and IOHDR), except `std-libhdr`, which is preprocessor input and not
+meant for GET. (`lsi4-root/g/BCPL`, `OLD` and `new` are blank files; `t` and
+`test` share their names with commands, whose sources take precedence.)
+
+## 68030 objects
+
+```
+./objects.sh SBC3_BCPL_DIR [CINTCODE_DIR]
+#   SBC3_BCPL_DIR  mega-micros-sbc3/src/diskimages/src/bcpl, with
+#                  sbc3/sial-68k-tripos.patch applied
+```
+
+After `build.sh`, this puts every portable module through `bcpl2sial`,
+`sial-68k ... tripos` and `vasm -Fbin` (GNU `as` via `tripobj.py` if vasm
+isn't on the PATH), and checks each result as a TRIPOS object file. Output
+in `work/tripos/`. Current result: all 49 `sys` and 108 `c` modules make
+objects with no relocations and a well-formed global table. Nothing has
+been run yet: that needs `mlib`, `klib` and the loader.
+
+## Stage 1: the kernel running BLIB
+
+```
+./stage1.sh [CINTCODE_DIR]
+```
+
+After `build.sh` and `objects.sh`, this builds `work/stage1/tripos1.srec`:
+the stage 1 kernel (`kernel/klib68k.asm`), BLIB and a test program
+(`kernel/stage1test`), as S-records for Mega-DOS. `load` it, then `go`.
+The test prints only failures, then `N passed, M failed`, then asks for
+a line of input (which tests `sardch`). The exit status is the number of
+failures. If qemu-m68k and the GNU m68k binutils are installed, it first
+runs the same test under qemu (68030), with the kernel's console, memory
+and exit going to Linux instead of the Mega-DOS BIOS.
+
+## Stage 2: tasks, packets, the console handler and the CLI
+
+```
+./stage2.sh [CINTCODE_DIR]
+```
+
+Builds `work/stage2/tripos2-test.srec` and `tripos2-cli.srec` with the
+stage 2 kernel (`kernel/tripos68k.asm`). `load` one, then `go`: a prologue
+hands the board over from Mega-DOS (as its `emutos` command does), moves
+the image to $2000 and starts TRIPOS, which then owns the machine (reset
+to get back to Mega-DOS).
+
+- `tripos2-test`: task 1 runs `kernel/stage2test` (38 checks of tasks,
+  priorities, packets, the clock, hold/release, dqpkt, changepri, flags,
+  deletetask and the store, all output through the console handler),
+  then reads a line.
+- `tripos2-cli`: task 1 is TRIPOS's CLI with `kernel/stage2-cli-init`. It
+  prompts `1>`; with no filing system, every command is "Can't load".
+
+Tasks in both: 3 the console handler (sys/bcpl/cohand) on devices -3
+and -4 (the DUART, interrupt driven), 4 a stand-in file handler
+(`kernel/nofs-handler`) that answers every request "device not mounted".
+With qemu-m68k and the GNU m68k binutils, both run under qemu first (the
+kernel's LINUX layer maps low memory at 0, so the root node is at $400 as
+on the board; the idle task polls the console and the clock).
+
+## Stage 3: the filing system
+
+```
+./stage3.sh [CINTCODE_DIR] [DISC_BLOCKS]
+```
+
+Builds `work/stage3/tripos3.srec` (the stage 2 kernel with a disc device,
+BLIB, the console handler, the SBC3 file handler as task 4, cli-init and
+the CLI) and `work/stage3/tripos-disc.img` (plus `.img.gz`), a TRIPOS disc
+of DISC_BLOCKS 512-byte blocks (default 65536, 32 MB) with:
+
+- `C`: every command that compiled (`work/tripos/c/*.obj`) and our `EX`
+- `S.INITIAL-COMMANDS`: run by cli-init before the console (an `echo`)
+- `T`: for temporary files
+
+**The disc.** The kernel's device -5 is the CompactFlash card (16-bit
+mode, polled PIO): at boot it reads the MBR and uses the first partition
+of type `$7F`. Make one at least DISC_BLOCKS sectors long and write the
+image to its start, for instance on Linux (card as `/dev/sdX`, new
+partition number N):
+
+```
+sudo fdisk /dev/sdX        # n (new partition), t (type) 7f, w
+sudo dd if=tripos-disc.img of=/dev/sdXN bs=512 conv=fsync
+```
+
+The format is TRIPOS FH3's, as AmigaDOS inherited it (OFS: 512-byte
+blocks, root in the middle, "DOS\0" and the root key in block 0), so
+`disc/tripdisc.py` and amitools' `xdftool` (as `.hdf`) both read it. The
+file handler takes the size from block 0, so the partition may be larger
+than the image.
+
+**Booting.** `load` `tripos3.srec`, `go`. cli-init starts the console
+handler and the file handler, assigns `CF0:` (the handler), `SYS:` (its
+root) and `T:`, runs `SYS:S.INITIAL-COMMANDS`, and sets `SYS:C` as the
+command directory. Paths use `.` or `/` between names: `type s.x`,
+`ex c`, `copy c.edit to t.e2`. TRIPOS's CLI has no `>` redirection:
+commands take `TO` instead (`type x to t.y`).
+
+**The file handler** (`kernel/sbc3-fh`, TRIPOS BCPL) is new: FH3 is not
+in the archive. It does locate/freelock/copydir, examine and examinenext
+(the FH3 info vector), discinfo, findinput/findoutput (stream buffers
+refilled and emptied with ACTION.READ/WRITE, and readwords/writewords),
+close, delete, rename and createdir, with a 24-block write-through cache
+and the free-block bitmap in store. Writing a file replaces any old one.
+
+`kernel/ex` is a disc `EX` (the archive's needs the Cambridge fileserver).
+
+**RAM bank 1.** The prologue asks the BIOS for bank 1 (BIOS_RAM_BANK 1)
+as well as bank 0. If it's there (4 KB or more), the store chain runs
+from the image's end to the top of bank 0, then through one block marked
+in use that covers the gap up to bank 1 at `$10000000`, then bank 1 as
+a free block. `getvec` steps over the gap like any other block in use,
+and never merges across it. The LINUX layer maps a 1 MB bank 1 at the
+same address, so qemu tests the same layout. `kernel/memtest` (in `C`)
+prints the store chain, then fills every free block it can get with an
+address pattern and checks it; `memtest quick` only prints.
+
+**qemu.** The LINUX layer's disc is the file `tripos.disc` in the current
+directory. stage3.sh runs a session on a 16384-block disc: `ex`, `ex c`,
+`type`, `type ... to`, `copy` (a 49-block file), `rename`, `createdir`,
+`delete`, then checks the disc with tripdisc. Copies were also checked
+byte for byte against the originals, including a file large enough to
+need an extension block, and amitools' fsck finds a disc written by
+TRIPOS clean.
+
+## Files
+
+- `tripos2modern.py`: the converter. The docstring lists every rewrite.
+  `src` mode for programs, `hdr` mode for headers; `-D TAG` / `-U TAG` for
+  conditional compilation (default on: `TRIPOS`, `68000TRIPOS`; the harness
+  adds `COMMAND` for commands).
+- `build.sh`: harness.
+- `stubs/`: headers that are missing from the archive, reconstructed from
+  how they are used. Each file says what is known and what is guessed.
+  - `PRELOADHDR.h`: preload packet codes and list layout (codes are new;
+    they only need to agree among seglib, preload-handler and preload).
+  - `ASSIGNLIB.h`: make/delete assignment, modelled on `cli-init`.
+  - `GETHEX.h`, `SORTLIST.h`: implemented and tested under cintsys.
+  - `OBJINFO.h`: interface copied from `com/bcpl/ex`; the functions are
+    placeholders that fail until the SBC3 file handler fixes the examine
+    layout.
+  - `FORKSEG.h`: placeholder until klib defines `createtask`'s arguments.
+  - `LIBHDR-SBC3.inc`: appended to LIBHDR. Adds `TCB.UPB = 40` and
+    `LOWBYTELS = FALSE` (68000 values from `std-libhdr`) and `SPLIT` (old
+    name for `splitname`).
+- `patches/`: fixes to the TRIPOS sources themselves.
+  - `bcpl-syn-default-label.patch`: closes a block before `DEFAULT:`.
+  - `ringprint-typo.patch`: `priter.vec` -> `printer.vec`.
+- `skip.txt`: files that are not BCPL modules.
+- `cambridge.txt`: modules needing Cambridge Ring, fileserver, name server,
+  IBM 370 or tape libraries. They are still compiled, and reported as SITE
+  rather than FAIL; a NOTE appears if one starts compiling.
+- `objects.sh`: the 68030 object pipeline (above).
+- `stage1.sh`, `stage2.sh`, `stage3.sh`: the kernel stages (above).
+- `kernel/`: `klib68k.asm` (stage 1), `tripos68k.asm` (stages 2 and 3),
+  `vasm2gas.py`, `mksrec.py`, and the BCPL: `stage1test`, `stage2test`,
+  `nofs-handler`, `stage2-cli-init`, `sbc3-cli-init`, `sbc3-fh`, `ex`,
+  `memtest`.
+- `disc/tripdisc.py`: makes and reads TRIPOS discs on the host
+  (`create IMG BLOCKS [NAME]`, `mkdir`, `put`, `get`, `list`, `check`).
+- `tripobj.py`: checks a TRIPOS object file (`check OBJ`), or assembles
+  sial-68k's output with GNU `as` and checks that (`gas ASM [OBJ]`).
+- `sbc3/sial-68k-tripos.patch`: for the SBC3 repo. Adds the `TRIPOS`
+  switch to `cintcode/com/sial-68k.b`, and a note to `native/README.md`.
+  Default output is unchanged (checked on 186 Sial files, and the
+  committed `blib.asm` regenerates byte for byte). Run `regen.sh` after
+  applying it to get the switch into the board's `sial-68k`.
+- `stage1.sh`: the stage 1 build (above).
+- `kernel/klib68k.asm`: the stage 1 kernel and run-time library. The
+  comment at the top explains the image layout and conventions.
+- `kernel/stage1test`: the test program, in TRIPOS BCPL.
+- `stage2.sh`: the stage 2 build (above).
+- `kernel/tripos68k.asm`: the stage 2 kernel. The comment at the top
+  explains the memory layout, the task switching and the device interface.
+- `kernel/stage2test`, `kernel/sbc3-cli-init`, `kernel/nofs-handler`: the
+  stage 2 BCPL (TRIPOS dialect).
+- `kernel/vasm2gas.py`: translates the kernel's vasm syntax for GNU `as`
+  (used when vasm isn't installed, and for the qemu build).
+- `kernel/mksrec.py`: binary to S-records (S3 data, S7 start address).
+- `tripos2modern.orig.py`: the version from the previous session, for
+  reference.

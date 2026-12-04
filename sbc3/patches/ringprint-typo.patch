@@ -1,0 +1,11 @@
+--- a/lsi4-root/com/bcpl/ringprint	2026-12-03 20:22:04.951334452 +0000
++++ b/lsi4-root/com/bcpl/ringprint	2026-12-03 20:22:04.952692530 +0000
+@@ -304,7 +304,7 @@
+                 IF 0 \= rdargs("To=Printer/a,Opt,Image/k",
+                     printer.vec, printersize/bytesperword) THEN
+                 $(  options.ok := setup.printer(printer.vec!0)
+-                    IF priter.vec!2\=0 THEN image.file := printer.vec!2
++                    IF printer.vec!2\=0 THEN image.file := printer.vec!2
+                     try.to.find.printer := TRUE
+                     IF options.ok THEN
+                     IF NOT decode.opt(printer.vec!1, dummy.opts) THEN 

@@ -1,0 +1,29 @@
+# Modules that depend on Cambridge site infrastructure whose libraries are not
+# in the archive and which has no counterpart on the SBC3.  build.sh still
+# compiles them, but reports failures here as SITE rather than FAIL.
+# set/module            needs
+sys/fserror             Cambridge Ring (RING, RINGSSP)
+sys/ringerror           Cambridge Ring (RING, RINGSSP, RINGHDR-NOGLOBS)
+sys/ringhand-mike       Cambridge Ring handler (RINGHANHDR)
+sys/help-fileserver-rc  Ring SSP library (SSPLIB uses the %% ring-word operator)
+sys/help-user           Ring SSP + RINGMAP
+sys/padprint-handler    Ring SSP/BSP printer server
+sys/info                Ring name server (SYNFIND, FINDSTRINGOUT)
+c/ex                    Ring SSP + RINGMAP for fileserver listings; disc-only EX needed (see notes)
+c/alter                 Cambridge fileserver access matrix (DIRHDR)
+c/protect               Cambridge fileserver handler manifests (FSFHMANIFESTS)
+c/balfour-printer       Ring printer (SSPLIB, CR82LIB, TSPARM)
+c/jobmsg                Ring name server (SYNFIND)
+c/message               Ring name server + user UID sets
+c/send                  Ring name server (SYNFIND)
+c/mapname               Ring SSP + RINGMAP
+c/ownname               Ring SSP
+c/set                   Ring SSP + fileserver lookup
+c/setterm               Ring SSP + RINGMAP
+c/ssp                   Ring SSP + XLOOKUP
+c/who                   Ring SSP + RINGMAP
+c/status370             IBM 370 link (BSPLIB)
+c/submit370             IBM 370 link (BSPLIB)
+c/to370                 IBM 370 link (BSPLIB)
+c/rdultape              Tape handler (TAPEHDR-*)
+c/wrultape              Tape handler (TAPEHDR-*)

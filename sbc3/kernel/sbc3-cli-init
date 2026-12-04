@@ -1,0 +1,104 @@
+// CLI-INIT for TRIPOS on the SBC3. Modelled on sys/bcpl/df0-cli-init.
+// Starts the console handler on the console devices (-3 input, -4
+// output) and the file handler (task 4) on the CompactFlash card's
+// TRIPOS partition, makes the assignments (CF0: the file handler, SYS:
+// its root, T: SYS:T), and sets up the CLI with SYS:C as the command
+// directory. SYS:S.INITIAL-COMMANDS, if there is one, is run first.
+
+SECTION "CLI-INIT"
+
+GET "LIBHDR"
+GET "CLIHDR"
+GET "IOHDR"
+GET "MANHDR"
+GET "FH3MANIFESTS"
+
+GLOBAL
+$(
+   maxglob  : ug+350
+$)
+
+LET cli.init(parm.pkt) = VALOF
+ $( LET pkt = VEC pkt.arg6
+    LET prompt = "%N> "
+    LET dummy = maxglob
+
+    pkt!pkt.link := notinuse
+    pkt!pkt.id := task.consolehandler
+    pkt!pkt.type := 0
+    pkt!pkt.arg1 := -3
+    pkt!pkt.arg2 := -4
+    qpkt(pkt); taskwait()
+
+    initio()
+    selectinput(findinput("**"))
+    selectoutput(findoutput("**"))
+
+    writes("*n*nTRIPOS starting (SBC3)*n")
+
+    pkt!pkt.id := task.debug
+    UNLESS qpkt(pkt)=0 DO taskwait()
+
+    pkt!pkt.id := task.filehandler
+    pkt!pkt.type := action.startup
+    UNLESS qpkt(pkt)=0 DO taskwait()
+
+    make.task.assignment("CF0", task.filehandler)
+    make.dir.assignment("SYS", "CF0:")
+    make.dir.assignment("T", "SYS:T")
+
+    cli.background := FALSE
+    cli.standardinput := input()
+    cli.currentinput := findinput("SYS:S.INITIAL-COMMANDS")
+    IF cli.currentinput=0 DO
+       cli.currentinput := cli.standardinput
+    cli.standardoutput := output()
+    cli.currentoutput  := cli.standardoutput
+    cli.commanddir := locatedir("SYS:C")
+    IF cli.commanddir=0 DO
+       writes("(no SYS:C: is the TRIPOS disc there?)*n")
+    returncode := 0
+    cli.returncode := 0
+    cli.faillevel  := cli.initialfaillevel
+    cli.result2 := 0
+    cli.commandfile%0 := 0
+    cli.defaultstack := cli.initialstack
+    cli.module := 0
+    FOR i = 0 TO prompt%0 DO
+       cli.prompt%i := prompt%i
+    start := cli.undefglobval
+
+    // The CLI calls unloadseg(result2) when this returns. This segment
+    // is part of the boot image, not loaded, so there's nothing to free.
+    result2 := 0
+    RESULTIS unloadseg
+ $)
+
+AND make.task.assignment(name, task) BE
+    $(
+    LET lv.alist        = rootnode ! rtn.info + info.assignments
+    LET avec    = getvec(ass.name + name%0/bytesperword)
+    IF avec=0 THEN abort(result2)
+    avec ! ass.link    := !lv.alist
+    avec ! ass.task    := task
+    avec ! ass.dir     := 0
+    avec ! ass.type    := dt.disc
+    FOR i=0 TO name%0 DO (avec+ass.name)%i := name%i
+    !lv.alist           := avec
+    $)
+
+AND make.dir.assignment(name, dirname) BE
+    $(
+    LET lock            = locatedir(dirname)
+    LET avec            = ?
+    LET lv.assignments  = rootnode ! rtn.info + info.assignments
+    IF lock=0 RETURN
+    avec        := getvec(ass.name + name%0/bytesperword)
+    IF avec=0 THEN abort(result2)
+    avec ! ass.link     := !lv.assignments
+    avec ! ass.task     := lock ! lock.task
+    avec ! ass.dir      := lock
+    avec ! ass.type     := dt.disc
+    FOR i=0 TO name%0 DO (avec+ass.name)%i := name%i
+    !lv.assignments     := avec
+    $)

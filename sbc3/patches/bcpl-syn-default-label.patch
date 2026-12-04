@@ -1,0 +1,10 @@
+--- a/lsi4-root/com/bcpl/bcpl-syn	2026-12-03 20:21:02.486463952 +0000
++++ b/lsi4-root/com/bcpl/bcpl-syn	2026-12-03 20:21:08.627301333 +0000
+@@ -744,6 +744,7 @@
+                   $)
+                 op := s.let
+                 ENDCASE
++             $)  // SBC3 port: close block before DEFAULT (2019 BCPL forbids labels inside it)
+ 
+         DEFAULT:!ptr := rdseq()
+                 UNLESS symb=s.rsect | symb=s.end DO

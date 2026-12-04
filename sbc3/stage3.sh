@@ -1,0 +1,134 @@
+#!/bin/bash
+# Stage 3: TRIPOS with a filing system. The stage 2 kernel (with the disc
+# device), BLIB, the console handler, the SBC3 file handler (task 4) and
+# the CLI; and a TRIPOS disc with the commands in C.
+#
+# Usage: stage3.sh [CINTCODE_DIR] [DISC_BLOCKS]
+# Run build.sh and objects.sh first. Output in work/stage3/:
+#   tripos3.srec       load it with Mega-DOS's 'load', then 'go'
+#   tripos-disc.img    the TRIPOS disc, DISC_BLOCKS 512-byte blocks
+#                      (default 65536, 32 MB): write it to the start of
+#                      the card's TRIPOS partition (MBR type $7F), which
+#                      must have at least that many sectors
+# If qemu-m68k and the GNU m68k binutils are installed, a Linux version
+# runs first under qemu, on a disc file, with a short session as input.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+C=${1:-$HOME/src/Cintpos/ATTIC/BCPL/cintcode}
+BLOCKS=${2:-65536}
+W=$HERE/work
+O=$W/stage3
+TOOLS=$W/tripos/tools
+DISC="python3 -I $HERE/disc/tripdisc.py"
+[ -f "$TOOLS/sial-68k" ] || { echo "run objects.sh first"; exit 1; }
+
+if command -v vasmm68k_mot >/dev/null; then ASM=vasm; else ASM=gas; fi
+GAS="m68k-linux-gnu-as -m68030 --register-prefix-optional"
+HAVEQEMU=no
+command -v qemu-m68k >/dev/null && command -v m68k-linux-gnu-as >/dev/null && HAVEQEMU=yes
+
+rm -rf "$O"; mkdir -p "$O"
+cp "$HERE/kernel/tripos68k.asm" "$O/"
+cp "$W/tripos/sys/blib.obj" "$W/tripos/sys/cohand.obj" "$W/tripos/sys/cli.obj" "$O/"
+
+# Our BCPL: convert, compile, assemble
+export BCPLROOT=$C BCPLPATH=$C/cin BCPLHDRS=$W/hdr:$C/g BCPLSCRIPTS=$C/s
+for m in sbc3-fh sbc3-cli-init ex memtest; do
+  python3 -I "$HERE/tripos2modern.py" src -o "$O" -H "$W/hdr" -D COMMAND "$HERE/kernel/$m"
+  ( cd "$O" &&
+    "$C/bin/cintsys" -c "$TOOLS/bcpl2sial $m.b to $m.sial" &&
+    "$C/bin/cintsys" -c "$TOOLS/sial-68k $m.sial to $m.asm tripos" ) > "$O/$m.log" 2>&1
+  if grep -qiE 'error|in TRIPOS code' "$O/$m.log" "$O/$m.asm"; then cat "$O/$m.log"; exit 1; fi
+  if [ $ASM = vasm ]; then
+    vasmm68k_mot -Fbin -m68030 -quiet -o "$O/$m.obj" "$O/$m.asm" || exit 1
+    python3 -I "$HERE/tripobj.py" check "$O/$m.obj" > /dev/null || exit 1
+  else
+    python3 -I "$HERE/tripobj.py" gas "$O/$m.asm" "$O/$m.obj" > /dev/null || exit 1
+  fi
+done
+
+# The image: objects 0 kernel, 1 BLIB, 2 console handler, 3 file
+# handler, 4 cli-init, 5 CLI
+cat > "$O/config.i" <<'EOF'
+; tripos3: made by stage3.sh
+cfg_segments:
+        dc.l    0,-1            ; 0: the kernel
+        dc.l    1,-1            ; 1: BLIB
+        dc.l    2,-1            ; 2: the console handler
+        dc.l    3,-1            ; 3: the file handler
+        dc.l    4,-1            ; 4: cli-init
+        dc.l    5,-1            ; 5: the CLI
+        dc.l    -2
+cfg_tasks:                      ; id, priority, stack, segments
+        dc.l    1,1000,1500,4,0,1,4,5
+        dc.l    3,4000,800,3,0,1,2
+        dc.l    4,2000,1000,3,0,1,3
+        dc.l    0
+cfg_initial:    dc.l    1
+EOF
+cat > "$O/tripos3.asm" <<'EOF'
+; tripos3: the kernel and its objects, then 0
+        include "tripos68k.asm"
+        incbin  "blib.obj"
+        incbin  "cohand.obj"
+        incbin  "sbc3-fh.obj"
+        incbin  "sbc3-cli-init.obj"
+        incbin  "cli.obj"
+        dc.l    0
+EOF
+
+build() {   # $1 = LINUX or BARE
+  local layer=$1 tag=tripos3-$1
+  ( cd "$O" &&
+    if [ $layer = BARE ] && [ $ASM = vasm ]; then
+      vasmm68k_mot -Fbin -m68030 -quiet -o "$tag.bin" tripos3.asm
+    else
+      python3 -I "$HERE/kernel/vasm2gas.py" tripos68k.asm tripos68k.s &&
+      python3 -I "$HERE/kernel/vasm2gas.py" config.i config.s &&
+      sed -i 's|"config.i"|"config.s"|' tripos68k.s &&
+      python3 -I "$HERE/kernel/vasm2gas.py" tripos3.asm "$tag.s" &&
+      sed -i 's|"tripos68k.asm"|"tripos68k.s"|' "$tag.s" &&
+      if [ $layer = LINUX ]; then
+        echo ' .globl entry' >> "$tag.s" &&
+        $GAS --defsym LINUX=1 -o "$tag.o" "$tag.s" &&
+        m68k-linux-gnu-ld -N -e entry -o "$tag" "$tag.o" 2>/dev/null
+      else
+        $GAS --defsym BARE=1 -o "$tag.o" "$tag.s" &&
+        m68k-linux-gnu-objcopy -O binary -j .text "$tag.o" "$tag.bin"
+      fi
+    fi )
+}
+
+# The disc: C (the commands: everything that compiled, and our EX), S
+# (INITIAL-COMMANDS), T (temporary files)
+mkdisc() {  # $1 = file, $2 = blocks
+  $DISC create "$1" "$2" TRIPOS &&
+  $DISC mkdir "$1" C && $DISC mkdir "$1" S && $DISC mkdir "$1" T &&
+  for f in "$W"/tripos/c/*.obj; do
+    m=$(basename "$f" .obj)
+    [ "$m" = ex ] && continue
+    $DISC put "$1" "$f" "C.$m" || return 1
+  done &&
+  $DISC put "$1" "$O/ex.obj" C.ex &&
+  $DISC put "$1" "$O/memtest.obj" C.memtest &&
+  printf 'echo "Welcome to TRIPOS on the SBC3"\n' > "$O/initial-commands" &&
+  $DISC put "$1" "$O/initial-commands" S.INITIAL-COMMANDS &&
+  $DISC check "$1"
+}
+
+if [ $HAVEQEMU = yes ]; then
+  build LINUX || exit 1
+  mkdisc "$O/tripos.disc" 16384 > /dev/null || exit 1
+  echo "--- tripos3 under qemu (68030):"
+  ( cd "$O" && printf 'ex\nex c\ntype s.initial-commands\ntype s.initial-commands to t.greeting\ntype t.greeting\ncopy c.edit to t.e2\nrename t.e2 as t.e3\ncreatedir t.sub\nex t\ndelete t.greeting\ndelete t.e3\ndelete t.sub\nex t\nmemtest\nnonesuch\n' |
+    timeout 120 qemu-m68k -cpu m68030 ./tripos3-LINUX ) | tee "$O/qemu.log" | grep -v '^  [A-Za-z0-9-]* *[0-9]*$'
+  grep -q "Welcome to TRIPOS" "$O/qemu.log" || { echo "TRIPOS didn't run its initial commands"; exit 1; }
+  $DISC check "$O/tripos.disc" || exit 1
+fi
+
+build BARE || exit 1
+python3 -I "$HERE/kernel/mksrec.py" "$O/tripos3-BARE.bin" 0x40000 > "$O/tripos3.srec"
+echo "$O/tripos3.srec: $(stat -c %s "$O/tripos3-BARE.bin") bytes (assembled with $ASM)"
+mkdisc "$O/tripos-disc.img" "$BLOCKS" | tail -1
+gzip -kf9 "$O/tripos-disc.img"
+echo "$O/tripos-disc.img: $BLOCKS blocks, for a TRIPOS partition (MBR type \$7F) of at least that many sectors"

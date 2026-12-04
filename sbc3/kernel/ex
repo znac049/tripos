@@ -1,0 +1,51 @@
+|| EX for the SBC3: list a directory on a disc file handler, through
+|| ACTION.EXAMINEOBJECT and ACTION.EXAMINENEXT and the FH3 info vector.
+|| (The archive's ex is built for the Cambridge fileserver.)
+||
+||   ex [dir]          the current directory if none is given
+
+SECTION "EX"
+
+GET "LIBHDR"
+GET "MANHDR"
+GET "FH3MANIFESTS"
+
+LET start() BE
+$( LET argv = VEC 20
+   LET info = VEC info.upb
+   LET name, lock, task = ?, ?, ?
+   LET files, dirs, bytes = 0, 0, 0
+   IF rdargs("DIR", argv, 20) = 0 DO
+   $( writes("Bad arguments for EX*N")
+      stop(20)
+   $)
+   name := argv!0 = 0 -> "", argv!0
+   lock := locatedir(name)
+   IF lock = 0 DO
+   $( writef("Can't find *"%S*"*N", name)
+      stop(20)
+   $)
+   task := lock!lock.task
+   UNLESS sendpkt(notinuse, task, action.examineobject, 0, 0, lock, info) DO
+   $( writef("Can't examine *"%S*"*N", name)
+      freeobj(lock)
+      stop(20)
+   $)
+   UNLESS info!info.dtype = st.userdir | info!info.dtype = st.root DO
+   $( writef("%S: %N bytes*N", info + info.name, info!info.size)
+      freeobj(lock)
+      RETURN
+   $)
+   writef("Directory *"%S*"*N", info + info.name)
+   WHILE sendpkt(notinuse, task, action.examinenext, 0, 0, lock, info) DO
+   $( TEST info!info.dtype = st.userdir
+      THEN $( writef("  %TU dir*N", info + info.name); dirs := dirs + 1 $)
+      OR $( writef("  %TU %I7*N", info + info.name, info!info.size)
+            files := files + 1
+            bytes := bytes + info!info.size
+         $)
+      IF testflags(1) DO $( writes("****BREAK*N"); BREAK $)
+   $)
+   writef("%N files (%N bytes), %N directories*N", files, bytes, dirs)
+   freeobj(lock)
+$)

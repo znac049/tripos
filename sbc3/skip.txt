@@ -1,0 +1,4 @@
+# Files in the source directories that are not BCPL modules.
+# set/module  reason
+sys/b         compile script (.k file/a; bcpl ... opt ...), not BCPL
+c/announce    one-line pointer to sys:sys.mail.bcpl.announce, which is not in the repo

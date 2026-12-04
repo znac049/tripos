@@ -1,0 +1,766 @@
+|| The SBC3 file handler (task 4): TRIPOS's FH3 disc structure, as
+|| AmigaDOS kept it (OFS, 512-byte blocks: see disc/tripdisc.py), on the
+|| disc device -5 (the TRIPOS partition of the CompactFlash card).
+||
+|| One packet at a time; a block cache, written through; the free-block
+|| bitmap kept in store and written back after each change. Paths use '.'
+|| (or '/') between names, as TRIPOS does; a name may start with
+|| "device:" (relative to the lock it came with, or the root for ":").
+||
+|| Streams: the handler sets up the stream's buffer and its refill and
+|| empty functions (run by the client task; they send ACTION.READ and
+|| ACTION.WRITE back here), as TRIPOS handlers do. readwords and
+|| writewords send 'R' and 'W'.
+
+SECTION "SBC3-FH"
+
+GET "LIBHDR"
+GET "IOHDR"
+GET "MANHDR"
+GET "FH3MANIFESTS"
+
+MANIFEST $(
+   bs          = 128            || words in a block
+   ht          = 72             || hash table size (bs - 56)
+   databytes   = 488            || data bytes in a data block
+   b.type      = 0
+   b.key       = 1
+   b.seq       = 2              || high sequence / data block sequence
+   b.size      = 3              || data block: bytes used
+   b.first     = 4              || header: first data; data: next data
+   b.csum      = 5
+   b.hashtab   = 6
+   b.bmflag    = bs-50          || root
+   b.bmpages   = bs-49
+   b.bytesize  = bs-47
+   b.days      = bs-23
+   b.name      = bs-20
+   b.hashchain = bs-4
+   b.parent    = bs-3
+   b.ext       = bs-2
+   b.stype     = bs-1
+
+   t.header    = 2
+   t.data.blk  = 8
+   t.ext       = 16
+
+   disc.dev    = -5
+   disc.read   = 1
+   disc.write  = 2
+   disc.size   = 3
+
+   ncache      = 24
+   bufbytes    = 488
+   error.discfull = 221
+
+   fcb.key     = 0              || an open file
+   fcb.size    = 1
+   fcb.pos     = 2
+   fcb.buf     = 3
+   fcb.output  = 4
+   fcb.keys    = 5              || its data block keys
+   fcb.nkeys   = 6
+   fcb.maxkeys = 7
+   fcb.cur     = 8              || writing: the data block being filled
+   fcb.curkey  = 9
+   fcb.curlen  = 10
+   fcb.upb     = 10
+$)
+
+GLOBAL $(
+   nblocks     : ug+10
+   rootkey     : ug+11
+   mounted     : ug+12
+   bitmap      : ug+13          || a bit per block: 1 free
+   bmkeys      : ug+14
+   nbmkeys     : ug+15
+   bmdirty     : ug+16
+   cachekey    : ug+17
+   cachebuf    : ug+18
+   cacheage    : ug+19
+   clock       : ug+20
+   usedblocks  : ug+21
+$)
+
+LET start(pkt) BE
+$( init()
+   $( handle(pkt)
+      flushbitmap()
+      pkt := taskwait()
+   $) REPEAT
+$)
+
+|| The disc and the cache
+
+AND devio(type, buf, key) = sendpkt(notinuse, disc.dev, type, 0, 0, buf, key)
+
+AND getblk(key) = VALOF
+$( LET slot = findslot(key)
+   IF cachekey!slot = key RESULTIS cachebuf!slot
+   cachekey!slot := -1
+   UNLESS devio(disc.read, cachebuf!slot, key) RESULTIS 0
+   cachekey!slot := key
+   RESULTIS cachebuf!slot
+$)
+
+|| A cache buffer for a block about to be written in full: zeroed
+AND newblk(key) = VALOF
+$( LET slot = findslot(key)
+   LET b = cachebuf!slot
+   FOR i = 0 TO bs-1 DO b!i := 0
+   cachekey!slot := key
+   RESULTIS b
+$)
+
+|| The slot holding key, or the least recently used one
+AND findslot(key) = VALOF
+$( LET best = 0
+   clock := clock + 1
+   FOR i = 0 TO ncache-1 DO
+   $( IF cachekey!i = key DO $( cacheage!i := clock; RESULTIS i $)
+      IF cacheage!i < cacheage!best DO best := i
+   $)
+   cacheage!best := clock
+   RESULTIS best
+$)
+
+|| Write a block (from the cache), with its checksum
+AND putblk(key, b) = VALOF
+$( b!b.csum := 0
+   b!b.csum := -sum(b)
+   RESULTIS devio(disc.write, b, key)
+$)
+
+AND sum(b) = VALOF
+$( LET s = 0
+   FOR i = 0 TO bs-1 DO s := s + b!i
+   RESULTIS s
+$)
+
+|| Mounting: the root is in the middle; the bitmap pages are listed in it
+
+AND init() BE
+$( cachekey := getvec(ncache)
+   cachebuf := getvec(ncache)
+   cacheage := getvec(ncache)
+   bmkeys := getvec(25)
+   FOR i = 0 TO ncache-1 DO
+   $( cachekey!i, cacheage!i := -1, 0
+      cachebuf!i := getvec(bs-1)
+   $)
+   clock, mounted, bitmap, bmdirty := 0, FALSE, 0, 0
+   nblocks := devio(disc.size, 0, 0)
+   IF nblocks < 8 RETURN
+   rootkey := nblocks/2
+   // A disc made by tripdisc (or AmigaDOS) has "DOS\0" and the root key
+   // in block 0: then the disc may be smaller than the partition
+   $( LET b = getblk(0)
+      IF b ~= 0 & b!0 = #X444F5300 & 2 <= b!2 <= nblocks/2 DO
+         rootkey, nblocks := b!2, 2 * b!2
+   $)
+   $( LET r = getblk(rootkey)
+      IF r = 0 | r!b.type ~= t.header | r!b.stype ~= st.root | sum(r) ~= 0 RETURN
+      nbmkeys := 0
+      FOR i = 0 TO 24 DO UNLESS r!(b.bmpages+i) = 0 DO
+      $( bmkeys!nbmkeys := r!(b.bmpages+i)
+         nbmkeys := nbmkeys + 1
+      $)
+   $)
+   bitmap := getvec(nblocks/32 + 1)
+   FOR i = 0 TO nblocks/32 DO bitmap!i := 0
+   usedblocks := 0
+   FOR p = 0 TO nbmkeys-1 DO
+   $( LET b = getblk(bmkeys!p)
+      IF b = 0 RETURN
+      FOR w = 1 TO bs-1 DO FOR bit = 0 TO 31 DO
+      $( LET k = 2 + p*(bs-1)*32 + (w-1)*32 + bit
+         IF k < nblocks DO
+            TEST ((b!w >> bit) & 1) = 1
+            THEN bitmap!(k/32) := bitmap!(k/32) | (1 << (k REM 32))
+            OR usedblocks := usedblocks + 1
+      $)
+   $)
+   mounted := TRUE
+$)
+
+AND isfree(k) = ((bitmap!(k/32) >> (k REM 32)) & 1) = 1
+
+AND setfree(k, free) BE
+$( LET m = 1 << (k REM 32)
+   TEST free
+   THEN $( bitmap!(k/32) := bitmap!(k/32) | m; usedblocks := usedblocks - 1 $)
+   OR   $( bitmap!(k/32) := bitmap!(k/32) & ~m; usedblocks := usedblocks + 1 $)
+   bmdirty := bmdirty | (1 << ((k-2) / ((bs-1)*32)))
+$)
+
+|| A free block, as near to `near` as can be; 0 if the disc is full
+AND alloc(near) = VALOF
+$( FOR k = near TO nblocks-1 IF isfree(k) DO $( setfree(k, FALSE); RESULTIS k $)
+   FOR k = 2 TO near-1 DO IF isfree(k) DO $( setfree(k, FALSE); RESULTIS k $)
+   result2 := error.discfull
+   RESULTIS 0
+$)
+
+AND flushbitmap() BE UNLESS bmdirty = 0 DO
+$( FOR p = 0 TO nbmkeys-1 UNLESS (bmdirty & (1 << p)) = 0 DO
+   $( LET b = newblk(bmkeys!p)
+      FOR w = 1 TO bs-1 DO FOR bit = 0 TO 31 DO
+      $( LET k = 2 + p*(bs-1)*32 + (w-1)*32 + bit
+         IF k < nblocks & isfree(k) DO b!w := b!w | (1 << bit)
+      $)
+      b!0 := 0
+      b!0 := -sum(b)
+      devio(disc.write, b, bmkeys!p)
+   $)
+   bmdirty := 0
+$)
+
+|| Names and directories
+
+AND hash(name) = VALOF
+$( LET h = name%0
+   FOR i = 1 TO name%0 DO h := (h*13 + capitalch(name%i)) & #X7FF
+   RESULTIS h REM ht
+$)
+
+AND samename(a, b) = VALOF
+$( UNLESS a%0 = b%0 RESULTIS FALSE
+   FOR i = 1 TO a%0 DO UNLESS capitalch(a%i) = capitalch(b%i) RESULTIS FALSE
+   RESULTIS TRUE
+$)
+
+|| The key of `name` in directory dirkey, or 0
+AND lookup(dirkey, name) = VALOF
+$( LET d = getblk(dirkey)
+   LET k = ?
+   IF d = 0 RESULTIS 0
+   k := d!(b.hashtab + hash(name))
+   UNTIL k = 0 DO
+   $( LET b = getblk(k)
+      IF b = 0 RESULTIS 0
+      IF samename(b + b.name, name) RESULTIS k
+      k := b!b.hashchain
+   $)
+   RESULTIS 0
+$)
+
+AND isdir(k) = VALOF
+$( LET b = getblk(k)
+   RESULTIS b ~= 0 & (b!b.stype = st.userdir | b!b.stype = st.root)
+$)
+
+|| Parse a path: the directory it starts in, and its components. The
+|| last component goes in `last`; the result is the key of the directory
+|| holding it (0 if a directory on the way is missing). An empty path, or
+|| one ending in ':', gives last%0 = 0: the directory itself.
+AND resolve(lockv, name, last) = VALOF
+$( LET dir = lockv = 0 -> rootkey, lockv!lock.key
+   LET p = 1
+   last%0 := 0
+   FOR i = 1 TO name%0 DO IF name%i = ':' DO
+   $( IF i = 1 DO dir := rootkey
+      p := i + 1
+      BREAK
+   $)
+   $( LET len = 0
+      WHILE p <= name%0 & name%p ~= '.' & name%p ~= '/' DO
+      $( IF len < 30 DO $( len := len + 1; last%len := name%p $)
+         p := p + 1
+      $)
+      last%0 := len
+      IF p > name%0 RESULTIS dir
+      p := p + 1                       || past the separator
+      IF len = 0 LOOP                  || (two separators, or a leading one)
+      dir := lookup(dir, last)
+      IF dir = 0 | NOT isdir(dir) DO
+      $( result2 := error.dirnotfound
+         RESULTIS 0
+      $)
+   $) REPEAT
+$)
+
+|| The key of the object `name` (relative to lock), or 0
+AND locate(lockv, name) = VALOF
+$( LET last = VEC 31/bytesperword
+   LET dir = resolve(lockv, name, last)
+   IF dir = 0 RESULTIS 0
+   IF last%0 = 0 RESULTIS dir
+   $( LET k = lookup(dir, last)
+      IF k = 0 DO result2 := error.objectnotfound
+      RESULTIS k
+   $)
+$)
+
+AND newlock(key) = VALOF
+$( LET l = getvec(lock.upb)
+   IF l = 0 RESULTIS 0
+   l!lock.link, l!lock.key, l!lock.access, l!lock.task := 0, key, shared.lock, taskid
+   RESULTIS l
+$)
+
+|| Put entry k (whose block has its name) on directory dirkey's chain
+AND link(dirkey, k) BE
+$( LET b = getblk(k)
+   LET h = b.hashtab + hash(b + b.name)
+   LET d = getblk(dirkey)
+   b!b.hashchain := d!h
+   b!b.parent := dirkey
+   putblk(k, b)
+   d := getblk(dirkey)
+   d!h := k
+   datstamp(d + b.days)
+   putblk(dirkey, d)
+$)
+
+|| Take entry k off directory dirkey's chain
+AND unlink(dirkey, k) BE
+$( LET b = getblk(k)
+   LET h = b.hashtab + hash(b + b.name)
+   LET next = b!b.hashchain
+   LET d = getblk(dirkey)
+   TEST d!h = k
+   THEN $( d!h := next; datstamp(d + b.days); putblk(dirkey, d) $)
+   OR $( LET p = d!h
+         UNTIL p = 0 DO
+         $( LET pb = getblk(p)
+            IF pb!b.hashchain = k DO
+            $( pb!b.hashchain := next
+               putblk(p, pb)
+               BREAK
+            $)
+            p := pb!b.hashchain
+         $)
+      $)
+$)
+
+|| A new header block for `name` (a file or directory) in dirkey
+AND newheader(dirkey, name, stype) = VALOF
+$( LET k = alloc(dirkey)
+   LET b = ?
+   IF k = 0 RESULTIS 0
+   b := newblk(k)
+   b!b.type, b!b.key, b!b.stype := t.header, k, stype
+   FOR i = 0 TO name%0 DO (b + b.name)%i := name%i
+   datstamp(b + b.days)
+   putblk(k, b)
+   link(dirkey, k)
+   RESULTIS k
+$)
+
+|| A file's data block keys, from its header and extension blocks
+AND datakeys(k, v, max) = VALOF
+$( LET n = 0
+   $( LET b = getblk(k)
+      IF b = 0 RESULTIS n
+      FOR i = 0 TO b!b.seq - 1 DO
+      $( IF n > max RESULTIS n
+         v!n := b!(b.hashtab + ht - 1 - i)
+         n := n + 1
+      $)
+      k := b!b.ext
+   $) REPEATUNTIL k = 0
+   RESULTIS n
+$)
+
+|| Free a file's blocks (or an empty directory's), and the header
+AND freeobject(k) BE
+$( LET b = getblk(k)
+   LET ext = b!b.ext
+   IF b!b.stype = st.file DO
+   $( LET e = k
+      $( LET eb = getblk(e)
+         FOR i = 0 TO eb!b.seq - 1 DO setfree(eb!(b.hashtab + ht - 1 - i), TRUE)
+         ext := eb!b.ext
+         UNLESS e = k DO setfree(e, TRUE)
+         e := ext
+      $) REPEATUNTIL e = 0
+   $)
+   setfree(k, TRUE)
+$)
+
+AND emptydir(k) = VALOF
+$( LET b = getblk(k)
+   FOR i = 0 TO ht-1 DO UNLESS b!(b.hashtab+i) = 0 RESULTIS FALSE
+   RESULTIS TRUE
+$)
+
+|| The packets
+
+AND handle(pkt) BE
+$( LET type = pkt!pkt.type
+   LET a1, a2, a3, a4 = pkt!pkt.arg1, pkt!pkt.arg2, pkt!pkt.arg3, pkt!pkt.arg4
+   LET res = FALSE
+   result2 := 0
+   IF type = action.startup | type = 0 | type = action.die DO
+   $( returnpkt(pkt, TRUE, 0)
+      RETURN
+   $)
+   UNLESS mounted DO
+   $( returnpkt(pkt, FALSE, error.device.not.mounted)
+      RETURN
+   $)
+   SWITCHON type INTO
+   $( DEFAULT:
+         result2 := error.actionnotknown
+         ENDCASE
+
+      CASE action.locateobject:
+      $( LET k = locate(a1, a2)
+         UNLESS k = 0 DO res := newlock(k)
+         ENDCASE
+      $)
+      CASE action.freelock:
+         freevec(a1)
+         res := TRUE
+         ENDCASE
+      CASE action.copydir:
+         res := newlock(a1 = 0 -> rootkey, a1!lock.key)
+         ENDCASE
+      CASE action.examineobject:
+         res := examine(a1 = 0 -> rootkey, a1!lock.key, a2)
+         ENDCASE
+      CASE action.examinenext:
+         res := examinenext(a1 = 0 -> rootkey, a1!lock.key, a2)
+         ENDCASE
+      CASE action.discinfo:
+         a1!discinfo.type := disctype.big
+         a1!discinfo.unit := 0
+         a1!discinfo.state := discstate.validated
+         a1!discinfo.space := nblocks
+         a1!discinfo.used := usedblocks
+         a1!discinfo.alloc := databytes
+         res := TRUE
+         ENDCASE
+
+      CASE act.findinput:
+      CASE action.findinput:
+         res := findinput(a1, a2, a3)
+         ENDCASE
+      CASE act.findoutput:
+      CASE action.findoutput:
+         res := findoutput(a1, a2, a3)
+         ENDCASE
+      CASE action.read:                || refill a stream's buffer
+      $( LET fcb = a1!scb.arg1
+         LET n = readbytes(fcb, a1!scb.buf, bufbytes)
+         a1!scb.pos, a1!scb.end := 0, n
+         res := n > 0
+         ENDCASE
+      $)
+      CASE action.write:               || empty one
+      $( LET fcb = a1!scb.arg1
+         res := writebytes(fcb, a1!scb.buf, a1!scb.pos)
+         a1!scb.pos, a1!scb.end := 0, bufbytes
+         ENDCASE
+      $)
+      CASE 'R':                        || readwords(fcb, v, n)
+         res := readbytes(a1, a2, a3 * bytesperword) / bytesperword
+         ENDCASE
+      CASE 'W':                        || writewords(fcb, v, n)
+         res := writebytes(a1, a2, a3 * bytesperword)
+         ENDCASE
+      CASE action.closeinput:
+         freevec(a1!fcb.buf)
+         freevec(a1!fcb.keys)
+         freevec(a1)
+         res := TRUE
+         ENDCASE
+      CASE action.closeoutput:
+         res := closeoutput(a1)
+         ENDCASE
+
+      CASE action.deleteobject:
+         res := delete(a1, a2)
+         ENDCASE
+      CASE action.renameobject:
+         res := rename(a1, a2, a3, a4)
+         ENDCASE
+      CASE action.createdir:
+      $( LET last = VEC 31/bytesperword
+         LET dir = resolve(a1, a2, last)
+         UNLESS dir = 0 DO
+            TEST last%0 = 0 | lookup(dir, last) ~= 0
+            THEN result2 := error.objectexists
+            OR $( LET k = newheader(dir, last, st.userdir)
+                  UNLESS k = 0 DO res := newlock(k)
+               $)
+         ENDCASE
+      $)
+   $)
+   returnpkt(pkt, res, result2)
+$)
+
+|| examine: the TRIPOS info vector (FH3MANIFESTS info.*)
+AND examine(k, info) = VALOF
+$( LET b = getblk(k)
+   LET c = info + info.comment
+   IF b = 0 RESULTIS FALSE
+   info!info.key := k
+   info!info.dtype := b!b.stype
+   FOR i = 0 TO (b + b.name)%0 DO (info + info.name)%i := (b + b.name)%i
+   info!info.type := b!b.type
+   info!info.size := b!b.stype = st.file -> b!b.bytesize, 0
+   info!(info.size+1) := b!b.stype = st.file ->
+      (b!b.bytesize + databytes - 1) / databytes, 0
+   FOR i = 0 TO 2 DO info!(info.date+i) := b!(b.days+i)
+   c%0 := 0
+   RESULTIS TRUE
+$)
+
+|| examinenext: the entry after the one in info (or the first, if info
+|| holds the directory itself)
+AND examinenext(dirkey, info) = VALOF
+$( LET prev = info!info.key
+   LET slot, k = 0, 0
+   UNLESS prev = dirkey DO
+   $( LET b = getblk(prev)
+      IF b = 0 RESULTIS FALSE
+      k := b!b.hashchain
+      slot := hash(b + b.name) + 1
+   $)
+   IF k = 0 DO
+   $( LET d = getblk(dirkey)
+      UNTIL slot >= ht | d!(b.hashtab + slot) ~= 0 DO slot := slot + 1
+      IF slot >= ht DO
+      $( result2 := error.nomoreentries
+         RESULTIS FALSE
+      $)
+      k := d!(b.hashtab + slot)
+   $)
+   RESULTIS examine(k, info)
+$)
+
+|| Streams
+
+AND fh.replenish(scb) =
+    sendpkt(notinuse, ABS (scb!scb.type), action.read, 0, 0, scb)
+
+AND fh.deplete(scb) =
+    sendpkt(notinuse, ABS (scb!scb.type), action.write, 0, 0, scb)
+
+|| Closing an output stream: BLIB's endstream calls func3 and doesn't
+|| empty the buffer, so this does, before closing
+AND fh.endout(scb) = VALOF
+$( LET task = ABS (scb!scb.type)
+   IF scb!scb.pos > 0 DO
+      sendpkt(notinuse, task, action.write, 0, 0, scb)
+   RESULTIS sendpkt(notinuse, task, action.closeoutput, 0, 0, scb!scb.arg1)
+$)
+
+AND newfcb(k) = VALOF
+$( LET fcb = getvec(fcb.upb)
+   IF fcb = 0 RESULTIS 0
+   FOR i = 0 TO fcb.upb DO fcb!i := 0
+   fcb!fcb.key := k
+   fcb!fcb.buf := getvec(bufbytes / bytesperword)
+   RESULTIS fcb
+$)
+
+AND findinput(scb, lockv, name) = VALOF
+$( LET k = locate(lockv, name)
+   LET fcb, b = ?, ?
+   IF k = 0 RESULTIS FALSE
+   b := getblk(k)
+   UNLESS b!b.stype = st.file DO
+   $( result2 := error.objectwrongtype
+      RESULTIS FALSE
+   $)
+   fcb := newfcb(k)
+   fcb!fcb.size := b!b.bytesize
+   fcb!fcb.maxkeys := (fcb!fcb.size + databytes - 1) / databytes
+   fcb!fcb.keys := getvec(fcb!fcb.maxkeys)
+   fcb!fcb.nkeys := datakeys(k, fcb!fcb.keys, fcb!fcb.maxkeys)
+   scb!scb.buf := fcb!fcb.buf
+   scb!scb.pos, scb!scb.end := 0, 0
+   scb!scb.func1 := fh.replenish
+   scb!scb.arg1 := fcb
+   RESULTIS TRUE
+$)
+
+|| Copy up to n bytes from the file's position to v%0...; how many
+AND readbytes(fcb, v, n) = VALOF
+$( LET done = 0
+   WHILE done < n & fcb!fcb.pos < fcb!fcb.size DO
+   $( LET pos = fcb!fcb.pos
+      LET blk, off = pos / databytes, pos REM databytes
+      LET len = databytes - off
+      LET b = getblk(fcb!fcb.keys!blk)
+      IF b = 0 BREAK
+      IF len > n - done DO len := n - done
+      IF len > fcb!fcb.size - pos DO len := fcb!fcb.size - pos
+      FOR i = 0 TO len-1 DO v%(done+i) := (b + b.hashtab)%(off+i)
+      done := done + len
+      fcb!fcb.pos := pos + len
+   $)
+   RESULTIS done
+$)
+
+AND findoutput(scb, lockv, name) = VALOF
+$( LET last = VEC 31/bytesperword
+   LET dir = resolve(lockv, name, last)
+   LET k, fcb = ?, ?
+   IF dir = 0 RESULTIS FALSE
+   IF last%0 = 0 DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+   k := lookup(dir, last)
+   UNLESS k = 0 DO                     || replace an existing file
+   $( IF isdir(k) DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+      unlink(dir, k)
+      freeobject(k)
+   $)
+   k := newheader(dir, last, st.file)
+   IF k = 0 RESULTIS FALSE
+   fcb := newfcb(k)
+   fcb!fcb.output := TRUE
+   fcb!fcb.maxkeys := 64
+   fcb!fcb.keys := getvec(64)
+   fcb!fcb.cur := getvec(bs-1)
+   scb!scb.buf := fcb!fcb.buf
+   scb!scb.pos, scb!scb.end := 0, bufbytes
+   scb!scb.func2 := fh.deplete
+   scb!scb.func3 := fh.endout
+   scb!scb.arg1 := fcb
+   RESULTIS TRUE
+$)
+
+|| The block being filled is full (or the file is closing): write it,
+|| pointing at the next one if there is to be one
+AND flushcur(fcb, more) = VALOF
+$( LET cur = fcb!fcb.cur
+   LET next = 0
+   IF fcb!fcb.curkey = 0 RESULTIS TRUE
+   IF more DO
+   $( next := alloc(fcb!fcb.curkey)
+      IF next = 0 RESULTIS FALSE
+   $)
+   cur!b.first := next
+   cur!b.size := fcb!fcb.curlen
+   cur!b.csum := 0
+   cur!b.csum := -sum(cur)
+   UNLESS devio(disc.write, cur, fcb!fcb.curkey) RESULTIS FALSE
+   IF more DO
+   $( LET n = fcb!fcb.nkeys
+      FOR i = 0 TO bs-1 DO cur!i := 0
+      cur!b.type, cur!b.key, cur!b.seq := t.data.blk, fcb!fcb.key, n + 1
+      fcb!fcb.curkey, fcb!fcb.curlen := next, 0
+      addkey(fcb, next)
+   $)
+   RESULTIS TRUE
+$)
+
+AND addkey(fcb, k) BE
+$( LET n = fcb!fcb.nkeys
+   IF n > fcb!fcb.maxkeys DO
+   $( LET max = fcb!fcb.maxkeys * 2
+      LET v = getvec(max)
+      FOR i = 0 TO n-1 DO v!i := fcb!fcb.keys!i
+      freevec(fcb!fcb.keys)
+      fcb!fcb.keys, fcb!fcb.maxkeys := v, max
+   $)
+   fcb!fcb.keys!n := k
+   fcb!fcb.nkeys := n + 1
+$)
+
+|| Append n bytes from v%0...
+AND writebytes(fcb, v, n) = VALOF
+$( LET done = 0
+   IF n > 0 & fcb!fcb.curkey = 0 DO    || the first data block
+   $( LET k = alloc(fcb!fcb.key)
+      LET cur = fcb!fcb.cur
+      IF k = 0 RESULTIS FALSE
+      FOR i = 0 TO bs-1 DO cur!i := 0
+      cur!b.type, cur!b.key, cur!b.seq := t.data.blk, fcb!fcb.key, 1
+      fcb!fcb.curkey, fcb!fcb.curlen := k, 0
+      addkey(fcb, k)
+   $)
+   WHILE done < n DO
+   $( LET len = databytes - fcb!fcb.curlen
+      IF len = 0 DO
+      $( UNLESS flushcur(fcb, TRUE) RESULTIS FALSE
+         LOOP
+      $)
+      IF len > n - done DO len := n - done
+      FOR i = 0 TO len-1 DO
+         (fcb!fcb.cur + b.hashtab)%(fcb!fcb.curlen + i) := v%(done+i)
+      fcb!fcb.curlen := fcb!fcb.curlen + len
+      fcb!fcb.size := fcb!fcb.size + len
+      done := done + len
+   $)
+   RESULTIS TRUE
+$)
+
+|| Close an output file: the last block, then the header (and extension
+|| blocks) with the data block keys
+AND closeoutput(fcb) = VALOF
+$( LET ok = flushcur(fcb, FALSE)
+   LET k = fcb!fcb.key
+   LET n = fcb!fcb.nkeys
+   LET keys = fcb!fcb.keys
+   LET hk = k
+   LET b = getblk(k)
+   b!b.bytesize := fcb!fcb.size
+   b!b.first := n = 0 -> 0, keys!0
+   datstamp(b + b.days)
+   $( LET i = 0
+      $( LET part = n - i
+         IF part > ht DO part := ht
+         b!b.seq := part
+         FOR j = 0 TO part-1 DO b!(b.hashtab + ht - 1 - j) := keys!(i+j)
+         i := i + part
+         TEST i < n
+         THEN $( LET e = alloc(k)
+                 LET eb = ?
+                 IF e = 0 DO $( ok := FALSE; BREAK $)
+                 b!b.ext := e
+                 putblk(k, b)
+                 eb := newblk(e)
+                 eb!b.type, eb!b.key, eb!b.parent, eb!b.stype := t.ext, e, hk, st.file
+                 k, b := e, eb
+              $)
+         OR $( b!b.ext := 0
+               putblk(k, b)
+               BREAK
+            $)
+      $) REPEAT
+   $)
+   freevec(fcb!fcb.buf)
+   freevec(fcb!fcb.keys)
+   freevec(fcb!fcb.cur)
+   freevec(fcb)
+   RESULTIS ok
+$)
+
+AND delete(lockv, name) = VALOF
+$( LET last = VEC 31/bytesperword
+   LET dir = resolve(lockv, name, last)
+   LET k = ?
+   IF dir = 0 RESULTIS FALSE
+   IF last%0 = 0 DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+   k := lookup(dir, last)
+   IF k = 0 DO $( result2 := error.objectnotfound; RESULTIS FALSE $)
+   IF isdir(k) & NOT emptydir(k) DO
+   $( result2 := error.directorynotempty
+      RESULTIS FALSE
+   $)
+   unlink(dir, k)
+   freeobject(k)
+   RESULTIS TRUE
+$)
+
+AND rename(fromlock, fromname, tolock, toname) = VALOF
+$( LET fname = VEC 31/bytesperword
+   LET tname = VEC 31/bytesperword
+   LET fdir = resolve(fromlock, fromname, fname)
+   LET tdir = resolve(tolock, toname, tname)
+   LET k, b = ?, ?
+   IF fdir = 0 | tdir = 0 RESULTIS FALSE
+   IF fname%0 = 0 | tname%0 = 0 DO $( result2 := error.objectwrongtype; RESULTIS FALSE $)
+   k := lookup(fdir, fname)
+   IF k = 0 DO $( result2 := error.objectnotfound; RESULTIS FALSE $)
+   UNLESS lookup(tdir, tname) = 0 DO $( result2 := error.objectexists; RESULTIS FALSE $)
+   unlink(fdir, k)
+   b := getblk(k)
+   FOR i = 0 TO tname%0 DO (b + b.name)%i := tname%i
+   putblk(k, b)
+   link(tdir, k)
+   RESULTIS TRUE
+$)

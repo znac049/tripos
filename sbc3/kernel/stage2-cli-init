@@ -1,0 +1,55 @@
+// CLI-INIT for stage 2 (no filing system): see sbc3-cli-init for the
+// current one. Starts the console handler and sets up the CLI; with no
+// filing system, commands can't be loaded.
+
+SECTION "CLI-INIT"
+
+GET "LIBHDR"
+GET "CLIHDR"
+GET "IOHDR"
+
+GLOBAL
+$(
+   maxglob  : ug+350
+$)
+
+LET cli.init(parm.pkt) = VALOF
+ $( LET pkt = VEC pkt.arg6
+    LET prompt = "%N> "
+    LET dummy = maxglob
+
+    pkt!pkt.link := notinuse
+    pkt!pkt.id := task.consolehandler
+    pkt!pkt.type := 0
+    pkt!pkt.arg1 := -3
+    pkt!pkt.arg2 := -4
+    qpkt(pkt); taskwait()
+
+    initio()
+    selectinput(findinput("**"))
+    selectoutput(findoutput("**"))
+
+    writes("*n*nTRIPOS starting (SBC3, no filing system yet)*n")
+
+    pkt!pkt.id := task.debug
+    UNLESS qpkt(pkt)=0 DO taskwait()
+
+    cli.background := FALSE
+    cli.standardinput := input()
+    cli.currentinput := cli.standardinput
+    cli.standardoutput := output()
+    cli.currentoutput  := cli.standardoutput
+    cli.commanddir := 0
+    returncode := 0
+    cli.returncode := 0
+    cli.faillevel  := cli.initialfaillevel
+    cli.result2 := 0
+    cli.commandfile%0 := 0
+    cli.defaultstack := cli.initialstack
+    cli.module := 0
+    FOR i = 0 TO prompt%0 DO
+       cli.prompt%i := prompt%i
+    start := cli.undefglobval
+    result2 := 0
+    RESULTIS unloadseg
+ $)

@@ -1,0 +1,200 @@
+|| Stage 2 test for the SBC3 TRIPOS kernel: tasks, packets, the clock and
+|| the console handler. It runs as task 1, with the console handler as
+|| task 3. It starts the console handler as cli-init does, then does all
+|| its output through it. Worker tasks are made from its own segment
+|| list, so they run this program too: their first packet says they're
+|| workers.
+
+SECTION "STAGE2"
+
+GET "LIBHDR"
+
+GLOBAL $(
+   passes   : ug
+   fails    : ug+1
+$)
+
+MANIFEST $(
+   act.worker = 5000        || reply with your task id
+   act.double = 5001        || reply with arg1 * 2
+   act.die    = 5002        || reply, then end
+$)
+
+LET start(pkt) BE
+   TEST pkt!pkt.type = act.worker
+   THEN worker(pkt)
+   OR main()
+
+|| A worker answers packets until it's told to die
+AND worker(pkt) BE
+$( LET p = pkt
+   $( SWITCHON p!pkt.type INTO
+      $( CASE act.worker: p!pkt.res1 := taskid; ENDCASE
+         CASE act.double: p!pkt.res1 := p!pkt.arg1 * 2; ENDCASE
+         CASE act.die:    p!pkt.res1 := 0
+                          qpkt(p)
+                          RETURN
+      $)
+      qpkt(p)
+      p := taskwait()
+   $) REPEAT
+$)
+
+AND check(name, ok) BE
+   TEST ok THEN passes := passes + 1
+   OR $( fails := fails + 1
+         writef("FAIL: %S*N", name)
+      $)
+
+AND checkn(name, got, want) BE
+   TEST got = want THEN passes := passes + 1
+   OR $( fails := fails + 1
+         writef("FAIL: %S: got %N, wanted %N*N", name, got, want)
+      $)
+
+AND newpkt(v, id, type, arg) = VALOF
+$( v!pkt.link, v!pkt.id, v!pkt.type := notinuse, id, type
+   v!pkt.res1, v!pkt.res2, v!pkt.arg1 := 0, 0, arg
+   RESULTIS v
+$)
+
+AND now() = rootnode!rtn.mins * 3000 + rootnode!rtn.ticks
+
+AND main() BE
+$( LET pkt = VEC pkt.arg6
+   LET p1 = VEC pkt.arg6
+   LET p2 = VEC pkt.arg6
+   LET seg = tcb!tcb.seglist
+   LET w1, w2 = ?, ?
+
+   || The console handler, on the console devices
+   newpkt(pkt, task.consolehandler, 0, -3)
+   pkt!pkt.arg2 := -4
+   qpkt(pkt); taskwait()
+   initio()
+   selectinput(findinput("**"))
+   selectoutput(findoutput("**"))
+   writes("*NTRIPOS stage 2 test*N")
+   passes, fails := 0, 0
+
+   $( LET v = VEC 2
+      datstamp(v)
+      writef("Days since 1978: %N, minutes today: %N*N", v!0, v!1)
+      check("the date is after 2025", v!0 > 17000)
+   $)
+
+   || Workers: one less important than this task, one more
+   w1 := createtask(seg, 400, 500)
+   w2 := createtask(seg, 400, 2500)
+   check("createtask", w1 > 0 & w2 > 0 & w1 ~= w2)
+   check("task table", rootnode!rtn.tasktab!w1 ~= 0)
+   checkn("createtask, same priority", createtask(seg, 400, 500), 0)
+   checkn("  result2", result2, 102)
+
+   || Packets: the first one starts the task
+   qpkt(newpkt(p1, w1, act.worker, 0))
+   checkn("taskwait gives the packet", taskwait(), p1)
+   checkn("worker's id", p1!pkt.res1, w1)
+   checkn("reply comes from it", p1!pkt.id, w1)
+   checkn("link not in use", p1!pkt.link, notinuse)
+   checkn("sendpkt", sendpkt(notinuse, w1, act.double, 0, 0, 21), 42)
+   sendpkt(notinuse, w2, act.worker, 0, 0)
+
+   || Priorities: w2 runs as soon as it's sent a packet; w1 only when
+   || this task waits. So w2's reply comes first.
+   qpkt(newpkt(p1, w1, act.double, 1))
+   qpkt(newpkt(p2, w2, act.double, 2))
+   checkn("more important task first", taskwait(), p2)
+   checkn("then the other", taskwait(), p1)
+
+   || Many packets
+   $( LET sum = 0
+      FOR i = 1 TO 500 DO
+         sum := sum + sendpkt(notinuse, w2, act.double, 0, 0, i) +
+                      sendpkt(notinuse, w1, act.double, 0, 0, i)
+      checkn("1000 round trips", sum, 4 * (500*501/2))
+   $)
+
+   || The clock
+   $( LET t0 = now()
+      delay(25)
+      $( LET d = now() - t0
+         check("delay(25) took 25 ticks or more", d >= 25)
+         check("delay(25) took under 2 seconds", d < 100)
+      $)
+      t0 := now()
+      delay(0)
+      check("delay(0) at once", now() - t0 < 3)
+   $)
+   || Two clock packets at once: the shorter comes back first
+   newpkt(p1, -1, 0, 20)
+   newpkt(p2, -1, 0, 5)
+   qpkt(p1); qpkt(p2)
+   checkn("shorter delay first", taskwait(), p2)
+   checkn("then the longer", taskwait(), p1)
+
+   || hold and release; dqpkt
+   check("hold", hold(w1) ~= 0)
+   checkn("hold again", hold(w1), 0)
+   checkn("  result2", result2, 110)
+   qpkt(newpkt(p1, w1, act.double, 50))
+   delay(5)
+   checkn("dqpkt from a held task", dqpkt(w1, p1), w1)
+   checkn("  link", p1!pkt.link, notinuse)
+   qpkt(newpkt(p1, w1, act.double, 50))
+   release(w1)
+   checkn("released task answers", taskwait(), p1)
+   checkn("  with", p1!pkt.res1, 100)
+
+   || changepri
+   check("changepri", changepri(w1, 3000) ~= 0)
+   checkn("  TCB", rootnode!rtn.tasktab!w1!tcb.pri, 3000)
+   checkn("changepri to a priority in use", changepri(w1, 1000), 0)
+   checkn("  result2", result2, 102)
+   checkn("still answers", sendpkt(notinuse, w1, act.double, 0, 0, 7), 14)
+
+   || flags
+   setflags(taskid, 4)
+   check("testflags set", testflags(4))
+   check("testflags cleared", NOT testflags(4))
+   setflags(w2, 8)
+   checkn("setflags on another", rootnode!rtn.tasktab!w2!tcb.flags & 8, 8)
+
+   || deletetask: only a dead task
+   checkn("deletetask, task alive", deletetask(w2), 0)
+   checkn("  result2", result2, 108)
+   sendpkt(notinuse, w1, act.die, 0, 0)
+   sendpkt(notinuse, w2, act.die, 0, 0)
+   delay(2)
+   check("deletetask", deletetask(w1) ~= 0 & deletetask(w2) ~= 0)
+   checkn("  task table", rootnode!rtn.tasktab!w1, 0)
+
+   || The store is all still in order
+   check("store chain", storeok())
+
+   writef("%N passed, %N failed*N", passes, fails)
+
+   || Console input through the handler (it echoes)
+   writes("Type a line (Return to finish): ")
+   wrch('*E')                  || (sends it without a newline)
+   $( LET n, ch = 0, rdch()
+      UNTIL ch = '*N' | ch = endstreamch DO
+      $( n := n + 1
+         ch := rdch()
+      $)
+      writef("%N characters*N", n)
+   $)
+   writes("Stage 2 test done.*N")
+$)
+
+|| Walk the store chain: sizes even and positive, ending with 0
+AND storeok() = VALOF
+$( LET p = rootnode!rtn.blklist
+   FOR i = 1 TO 100000 DO
+   $( LET size = !p & -2
+      IF !p = 0 RESULTIS TRUE
+      IF size <= 0 | (size & 1) ~= 0 RESULTIS FALSE
+      p := p + size
+   $)
+   RESULTIS FALSE
+$)

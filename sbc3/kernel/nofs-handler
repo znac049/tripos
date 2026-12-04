@@ -1,0 +1,14 @@
+// A stand-in for the file handler (task 4), until the SBC3 has one.
+// BLIB sends file requests (findinput, locateobj, loadseg ...) to the
+// file handler and aborts if there's no such task, so this one answers
+// every request: it failed, the device isn't mounted.
+
+SECTION "NOFS"
+
+GET "LIBHDR"
+GET "MANHDR"
+
+LET start(pkt) BE
+$( returnpkt(pkt, 0, error.device.not.mounted)
+   pkt := taskwait()
+$) REPEAT

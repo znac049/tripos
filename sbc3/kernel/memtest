@@ -1,0 +1,86 @@
+|| MEMTEST for the SBC3: show the store, then test it.
+||
+|| Walks the store chain (from RTN.BLKLIST: each block's first word is its
+|| size in words, odd if it's free, and the chain ends with 0), and prints
+|| each run of memory: free and used words, and the largest free block.
+|| A block in use bigger than 64K words is shown on its own: on a board
+|| with RAM bank 1, it's the one that covers the gap between the banks.
+||
+|| Then (unless QUICK) it takes 64K-byte vectors with getvec until there
+|| are none left, writes each word with a pattern made from its address,
+|| reads them all back, and frees them. Bank 1 starts at $10000000.
+||
+||   memtest [QUICK]
+
+SECTION "MEMTEST"
+
+GET "LIBHDR"
+
+MANIFEST $( chunk = 16383; maxchunks = 2000; bank1 = #X10000000 >> 2 $)
+
+LET start() BE
+$( LET argv = VEC 10
+   IF rdargs("QUICK/S", argv, 10) = 0 DO
+   $( writes("Bad arguments for MEMTEST*N"); stop(20) $)
+   writef("Store: %N K words*N", rootnode!rtn.memsize)
+   map()
+   UNLESS argv!0 DO runtest()
+$)
+
+AND map() BE
+$( LET p = rootnode!rtn.blklist
+   LET start, free, used, big = p, 0, 0, 0
+   $( LET s = !p
+      IF s = 0 BREAK
+      TEST (s & 1) = 1
+      THEN $( s := s - 1
+              free := free + s
+              IF s > big DO big := s
+           $)
+      OR TEST s > 65536
+         THEN $( show(start, p, free, used, big)
+                 writef("  %X8-%X8  in use: %N words (the gap?)*N",
+                        p << 2, ((p + s) << 2) - 1, s)
+                 start, free, used, big := p + s, 0, 0, 0
+              $)
+         OR used := used + s
+      p := p + s
+   $) REPEAT
+   show(start, p, free, used, big)
+$)
+
+AND show(lo, hi, free, used, big) BE
+   UNLESS lo = hi DO
+      writef("  %X8-%X8  free %N, used %N words; largest free %N*N",
+             lo << 2, (hi << 2) - 1, free, used, big)
+
+AND runtest() BE
+$( LET v = getvec(maxchunks)
+   LET n, inbank1, bad = 0, 0, 0
+   IF v = 0 DO $( writes("No store for the test*N"); RETURN $)
+   WHILE n <= maxchunks DO
+   $( LET c = getvec(chunk)
+      IF c = 0 BREAK
+      v!n := c
+      n := n + 1
+      IF c >= bank1 DO inbank1 := inbank1 + 1
+      FOR i = 0 TO chunk DO c!i := (c + i) NEQV #X5A5A5A5A
+      IF testflags(1) DO $( writes("****BREAK*N"); BREAK $)
+   $)
+   writef("Took %N vectors of %N bytes (%N in bank 1); checking*N",
+          n, (chunk + 1) * 4, inbank1)
+   FOR j = 0 TO n-1 DO
+   $( LET c = v!j
+      FOR i = 0 TO chunk DO
+         UNLESS c!i = ((c + i) NEQV #X5A5A5A5A) DO
+         $( IF bad < 10 DO
+               writef("Bad at %X8: %X8, not %X8*N", (c + i) << 2,
+                      c!i, (c + i) NEQV #X5A5A5A5A)
+            bad := bad + 1
+         $)
+   $)
+   FOR j = 0 TO n-1 DO freevec(v!j)
+   freevec(v)
+   writef("%N bad words*N", bad)
+   map()
+$)

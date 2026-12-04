@@ -1,0 +1,289 @@
+|| Stage 1 test for the SBC3 TRIPOS kernel: BLIB, the run-time library
+|| and the generated code, on one task with no I/O system. Each check
+|| prints only if it fails; the result is the number of failures, which
+|| is the program's exit status.
+
+SECTION "STAGE1"
+
+GET "LIBHDR"
+
+GLOBAL $(
+   passes   : ug
+   fails    : ug+1
+   capbuf   : ug+2
+   ljlev    : ug+3
+   ljlab    : ug+4
+   src      : ug+5
+   srcpos   : ug+6
+   coB      : ug+7
+$)
+
+LET start(parm) = VALOF
+$( wrch := sawrch
+   passes, fails := 0, 0
+   writes("TRIPOS stage 1 test*N")
+
+   test.writef()
+   test.strings()
+   test.store()
+   test.muldiv()
+   test.longjump()
+   test.aptovec()
+   test.coroutines()
+   test.bytes()
+   test.readn()
+   test.switch()
+
+   writef("%N passed, %N failed*N", passes, fails)
+   test.input()
+   RESULTIS fails
+$)
+
+AND check(name, ok) BE
+   TEST ok THEN passes := passes + 1
+   OR $( fails := fails + 1
+         writef("FAIL: %S*N", name)
+      $)
+
+AND checkn(name, got, want) BE
+   TEST got = want THEN passes := passes + 1
+   OR $( fails := fails + 1
+         writef("FAIL: %S: got %N (#X%X8), wanted %N (#X%X8)*N",
+                name, got, got, want, want)
+      $)
+
+AND checks(name, got, want) BE
+   TEST compstring(got, want) = 0 & got%0 = want%0
+   THEN passes := passes + 1
+   OR $( fails := fails + 1
+         writef("FAIL: %S: got *"%S*", wanted *"%S*"*N", name, got, want)
+      $)
+
+|| writef, with its output caught in capbuf
+AND capwrch(ch) BE
+$( LET n = capbuf%0 + 1
+   IF n <= 255 DO $( capbuf%n := ch; capbuf%0 := n $)
+$)
+
+AND fmt(f, a, want) BE
+$( capbuf%0 := 0
+   wrch := capwrch
+   writef(f, a)
+   wrch := sawrch
+   checks(f, capbuf, want)
+$)
+
+AND test.writef() BE
+$( LET b = VEC 64
+   capbuf := b
+   fmt("%N", 1234, "1234")
+   fmt("%N", -56, "-56")
+   fmt("%N", 0, "0")
+   fmt("%I5", 42, "   42")
+   fmt("%I5", -42, "  -42")
+   fmt("%X4", #XBEEF, "BEEF")
+   fmt("%X8", -1, "FFFFFFFF")
+   fmt("%O3", 8, "010")
+   fmt("%S", "str", "str")
+   fmt("%T6", "ab", "ab    ")
+   fmt("%C", 'Q', "Q")
+   fmt("%U9", 7, "        7")
+   fmt("<%N>", 2147483647, "<2147483647>")
+   fmt("a%%b", 0, "a%b")
+$)
+
+AND test.strings() BE
+$( LET v = VEC 20
+   LET s = VEC 20
+   checkn("capitalch", capitalch('q'), 'Q')
+   checkn("capitalch 2", capitalch('5'), '5')
+   check("compch", compch('a', 'B') < 0)
+   checkn("compstring =", compstring("abc", "ABC"), 0)
+   check("compstring <", compstring("abc", "abd") < 0)
+   check("compstring >", compstring("abcd", "abc") > 0)
+   unpackstring("hello", v)
+   checkn("unpackstring len", v!0, 5)
+   checkn("unpackstring ch", v!2, 'e')
+   packstring(v, s)
+   checks("packstring", s, "hello")
+$)
+
+|| getvec and freevec
+AND test.store() BE
+$( LET v = VEC 50
+   LET ok = TRUE
+   FOR i = 0 TO 50 DO
+   $( v!i := getvec(i*7 + 1)
+      IF v!i = 0 DO $( ok := FALSE; BREAK $)
+      FOR j = 0 TO i*7 + 1 DO v!i!j := i*1000 + j
+   $)
+   check("getvec", ok)
+   IF ok DO
+   $( FOR i = 1 TO 50 BY 2 DO $( freevec(v!i); v!i := 0 $)
+      FOR i = 1 TO 50 BY 2 DO
+      $( v!i := getvec(i*3 + 2)
+         FOR j = 0 TO i*3 + 2 DO v!i!j := -j
+      $)
+      FOR i = 0 TO 50 BY 2 DO
+         FOR j = 0 TO i*7 + 1 UNLESS v!i!j = i*1000 + j DO ok := FALSE
+      check("vectors intact after freevec", ok)
+      FOR i = 0 TO 50 DO freevec(v!i)
+   $)
+   checkn("getvec too big", getvec(100000000), 0)
+   checkn("getvec result2", result2, 103)
+   freevec(0)
+   $( LET a = getvec(1000)
+      freevec(a)
+      checkn("store reused", getvec(1000), a)
+      freevec(a)
+   $)
+$)
+
+AND test.muldiv() BE
+$( checkn("muldiv", muldiv(123456, 654321, 1000), 80779853)
+   checkn("muldiv rem", result2, 376)
+   checkn("muldiv neg", muldiv(-7, 3, 2), -10)
+   checkn("muldiv neg rem", result2, -1)
+$)
+
+AND test.longjump() BE
+   checkn("longjump", lj.outer(), 42)
+
+AND lj.outer() = VALOF
+$( ljlev := level()
+   ljlab := L
+   lj.deep(10)
+   RESULTIS 0
+L: RESULTIS 42
+$)
+
+AND lj.deep(n) BE
+   TEST n = 0 THEN longjump(ljlev, ljlab)
+   OR lj.deep(n-1)
+
+AND apt.f(v, n) = VALOF
+$( LET s = 0
+   FOR i = 0 TO n DO v!i := i
+   FOR i = 0 TO n DO s := s + v!i
+   RESULTIS s
+$)
+
+AND test.aptovec() BE
+   checkn("aptovec", aptovec(apt.f, 99), 4950)
+
+|| Coroutines
+AND gen.body(first) = VALOF
+$( LET i = first
+   $( cowait(i)
+      i := i + 1
+   $) REPEAT
+$)
+
+AND stopper(x) BE stop(x + 1)
+
+AND resA(x) = VALOF
+$( LET y = resumeco(coB, x * 10)
+   RESULTIS y * 100
+$)
+
+AND resB(x) = cowait(x + 5)
+
+AND test.coroutines() BE
+$( LET co = createco(gen.body, 200)
+   LET sum = callco(co, 5)
+   FOR i = 1 TO 9 DO sum := sum + callco(co, 0)
+   checkn("generator", sum, 95)
+   deleteco(co)
+
+   co := createco(stopper, 200)
+   checkn("stop in a coroutine", callco(co, 76), 77)
+   checkn("stop sets returncode", returncode, 77)
+   checkn("coroutine again", callco(co, 10), 11)
+   returncode := 0
+   deleteco(co)
+
+   co := createco(resA, 200)
+   coB := createco(resB, 200)
+   checkn("resumeco", callco(co, 1), 15)
+   checkn("resumed coroutine returns", callco(co, 3), 300)
+   deleteco(co)
+   deleteco(coB)
+
+   $( LET c = createco(gen.body, 300)
+      deleteco(c)
+      checkn("deleteco frees", createco(gen.body, 300), c)
+      deleteco(c)
+   $)
+$)
+
+|| Bytes: the 68030 is big-endian
+AND test.bytes() BE
+$( LET v = VEC 10
+   FOR i = 0 TO 43 DO v%i := i
+   checkn("bytes", v!0, #X00010203)
+   checkn("byteget", byteget(v, 5), 5)
+   byteput(v, 5, 99)
+   checkn("byteput", v%5, 99)
+   put2bytes(v, 3, #XABCD)
+   checkn("get2bytes", get2bytes(v, 3), #XABCD)
+   checkn("put2bytes order", v%6, #XAB)
+   checkn("gbytes", gbytes((v<<2) + 1, 2), #X0102)
+   checkn("gbytes 1", gbytes((v<<2) + 9, 1), 9)
+   pbytes((v<<2) + 8, 4, #X11223344)
+   checkn("pbytes", v!2, #X11223344)
+   v!3 := 10
+   v!3 +:= 5
+   checkn("+:=", v!3, 15)
+   v!3 -:= 20
+   checkn("-:=", v!3, -5)
+$)
+
+|| readn, reading a string through rdch and unrdch
+AND strrdch() = VALOF
+$( IF srcpos >= src%0 RESULTIS endstreamch
+   srcpos := srcpos + 1
+   RESULTIS src%srcpos
+$)
+
+AND strunrdch() BE srcpos := srcpos - 1
+
+AND test.readn() BE
+$( LET r, u = rdch, unrdch
+   src, srcpos := "  -1234 77x", 0
+   rdch, unrdch := strrdch, strunrdch
+   checkn("readn", readn(), -1234)
+   checkn("readn 2", readn(), 77)
+   checkn("readn stops", rdch(), 'x')
+   rdch, unrdch := r, u
+$)
+
+|| SWITCHON: a jump table, and a sparse one
+AND sw(n) = VALOF SWITCHON n INTO
+$( CASE 1: RESULTIS 10
+   CASE 2: RESULTIS 20
+   CASE 3: CASE 4: RESULTIS 34
+   CASE 5: RESULTIS 50
+   CASE 6: RESULTIS 60
+   CASE 1000: RESULTIS 1000
+   CASE -7: RESULTIS -70
+   DEFAULT: RESULTIS -1
+$)
+
+AND test.switch() BE
+$( LET s = 0
+   FOR i = -8 TO 8 DO s := s + sw(i)
+   checkn("switchon", s, 10+20+34+34+50+60-70-1*10)
+   checkn("switchon far", sw(1000), 1000)
+$)
+
+|| Console input, through sardch: echo a line and say how long it was
+AND test.input() BE
+$( LET n = 0
+   writes("Type a line (Return to finish): ")
+   $( LET ch = sardch()
+      IF ch = '*N' | ch = endstreamch BREAK
+      sawrch(ch)
+      n := n + 1
+   $) REPEAT
+   writef("*N%N characters*N", n)
+$)
