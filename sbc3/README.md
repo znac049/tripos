@@ -331,6 +331,8 @@ TRIPOS clean.
 - `patches/`: fixes to the TRIPOS sources themselves.
   - `bcpl-syn-default-label.patch`: closes a block before `DEFAULT:`.
   - `ringprint-typo.patch`: `priter.vec` -> `printer.vec`.
+  - `cohand-bs-erases.patch`: the console handler takes BS (Backspace,
+    `$08`) as DEL (`$7F`), its erase key, as terminals send either.
 - `skip.txt`: files that are not BCPL modules.
 - `cambridge.txt`: modules needing Cambridge Ring, fileserver, name server,
   IBM 370 or tape libraries. They are still compiled, and reported as SITE

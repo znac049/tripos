@@ -153,9 +153,10 @@ if [ $HAVEQEMU = yes ]; then
 fi
 if [ $HAVEQEMU = yes ]; then
   echo "--- tripos3 under qemu (68030):"
-  ( cd "$O" && printf 'ex\nex c\ntype s.initial-commands\ntype s.initial-commands to t.greeting\ntype t.greeting\ncopy c.edit to t.e2\nrename t.e2 as t.e3\ncreatedir t.sub\nex t\ndelete t.greeting\ndelete t.e3\ndelete t.sub\nex t\nmemtest\ncopydir s to t.s3\nnonesuch\n' |
+  ( cd "$O" && printf 'ex\nex c\ntype s.initial-commands\ntype s.initial-commands to t.greeting\ntype t.greeting\ncopy c.edit to t.e2\nrename t.e2 as t.e3\ncreatedir t.sub\nex t\ndelete t.greeting\ndelete t.e3\ndelete t.sub\nex t\nmemtest\ncopydir s to t.s3\necho abX\010c\nnonesuch\n' |
     timeout 120 $QEMURUN ./tripos3-LINUX ) | tee "$O/qemu.log" | grep -v '^  [A-Za-z0-9-]* *[0-9]*$'
   grep -q "Welcome to TRIPOS" "$O/qemu.log" || { echo "TRIPOS didn't run its initial commands"; exit 1; }
+  grep -q "> abc$" "$O/qemu.log" || { echo "BS didn't erase"; exit 1; }
   # copydir (through EXALL: and OBJINFO): a word copy, so the file's
   # contents and then zeros to a word's end
   $DISC get "$O/tripos.disc" T.s3.INITIAL-COMMANDS "$O/s3.back" > /dev/null &&

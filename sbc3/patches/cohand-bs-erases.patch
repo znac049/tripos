@@ -1,0 +1,13 @@
+--- a/lsi4-root/sys/bcpl/cohand	2026-12-06 17:07:21.621268753 +0000
++++ b/lsi4-root/sys/bcpl/cohand	2026-12-06 17:07:21.655063469 +0000
+@@ -330,8 +330,8 @@
+                $( LET char = (pkt.chres ! pkt) & #177
+                   LET res2 = pkt.res2 ! pkt
+                   qpkt(pkt)
+-                  IF res2 = 0 THEN
+-                    callco(in.coroutine,char)
++                  IF res2 = 0 THEN   // (SBC3: BS erases, as DEL does)
++                    callco(in.coroutine,char = char.bs -> char.rubout, char)
+                   ENDCASE
+                $)
+ 

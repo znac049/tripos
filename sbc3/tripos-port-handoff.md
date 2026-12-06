@@ -61,7 +61,7 @@ Old: `||` comments, `[ ]` -> `( )`, upper-case everything. Added:
 - `OBJINFO`: interface (manifests, globals ug+112..114) copied from `com/bcpl/ex`; the functions (6 Dec) decode FH3's info vector as our handlers give it (see below).
 - `FORKSEG`: **placeholder** until klib's `createtask` is defined.
 - `LIBHDR-SBC3.inc`: `TCB.UPB`, `LOWBYTELS`, and `SPLIT : 107` (old name for `splitname`, used by `find`).
-- Patches to TRIPOS sources: `bcpl-syn` (close a block before `DEFAULT:`; 2019 BCPL forbids case labels inside a block with declarations), `ringprint` (typo `priter.vec`).
+- Patches to TRIPOS sources: `bcpl-syn` (close a block before `DEFAULT:`; 2019 BCPL forbids case labels inside a block with declarations), `ringprint` (typo `priter.vec`), `cohand` (6 Dec: BS erases as DEL does: mapped where a typed character comes in, ACT.TTYIN; BS output is unchanged).
 
 ### Not ported (`cambridge.txt`)
 
@@ -191,4 +191,4 @@ Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on t
 - `kernel/memtest` on the disc: the store map, then 64 KB vectors until getvec fails, an address pattern written and checked. qemu: 1263 K words; 77 vectors, 15 in bank 1, 0 bad.
 - Not yet on the board.
 
-Stage 3 is done on the board, with bank 1, DEBUG, booting from a file and FAT0:, and `ex` sorts (6 Dec: by name, case-insensitively; NOSORT for the handler's order). Then the disc validator (6 Dec). Then OBJINFO, EX:/EXALL: and copydir (6 Dec). Next: BS as an erase key in the console handler.
+Stage 3 is done on the board, with bank 1, DEBUG, booting from a file and FAT0:, and `ex` sorts (6 Dec: by name, case-insensitively; NOSORT for the handler's order). Then the disc validator (6 Dec). Then OBJINFO, EX:/EXALL: and copydir, and BS erasing (6 Dec). The list from the start of stage 3 is done.
