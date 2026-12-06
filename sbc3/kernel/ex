@@ -2,7 +2,10 @@
 || ACTION.EXAMINEOBJECT and ACTION.EXAMINENEXT and the FH3 info vector.
 || (The archive's ex is built for the Cambridge fileserver.)
 ||
-||   ex [dir]          the current directory if none is given
+||   ex [dir] [NOSORT]  the current directory if none is given
+||
+|| Entries are listed by name, without regard to case (NOSORT: in the
+|| order the handler gives them).
 
 SECTION "EX"
 
@@ -10,16 +13,22 @@ GET "LIBHDR"
 GET "MANHDR"
 GET "FH3MANIFESTS"
 
+MANIFEST $( n.link = 0; n.dir = 1; n.size = 2; n.name = 3 $)
+
+GLOBAL $( files: ug; dirs: ug+1; bytes: ug+2 $)
+
 LET start() BE
 $( LET argv = VEC 20
    LET info = VEC info.upb
    LET name, lock, task = ?, ?, ?
-   LET files, dirs, bytes = 0, 0, 0
-   IF rdargs("DIR", argv, 20) = 0 DO
+   LET list, sorting = 0, ?
+   files, dirs, bytes := 0, 0, 0
+   IF rdargs("DIR,NOSORT/S", argv, 20) = 0 DO
    $( writes("Bad arguments for EX*N")
       stop(20)
    $)
    name := argv!0 = 0 -> "", argv!0
+   sorting := argv!1 = 0
    lock := locatedir(name)
    IF lock = 0 DO
    $( writef("Can't find *"%S*"*N", name)
@@ -38,14 +47,59 @@ $( LET argv = VEC 20
    $)
    writef("Directory *"%S*"*N", info + info.name)
    WHILE sendpkt(notinuse, task, action.examinenext, 0, 0, lock, info) DO
-   $( TEST info!info.dtype = st.userdir
-      THEN $( writef("  %TU dir*N", info + info.name); dirs := dirs + 1 $)
-      OR $( writef("  %TU %I7*N", info + info.name, info!info.size)
-            files := files + 1
-            bytes := bytes + info!info.size
-         $)
+   $( LET isdir = info!info.dtype = st.userdir
+      IF sorting DO
+      $( LET n = info + info.name
+         LET node = getvec(n.name + n%0 / bytesperword)
+         TEST node = 0
+         THEN $( writes("(Not enough store to sort: the rest as they come)*N")
+                 sorting := FALSE
+              $)
+         OR $( node!n.dir, node!n.size := isdir, info!info.size
+               FOR i = 0 TO n%0 DO (node + n.name)%i := n%i
+               list := insert(list, node)
+               LOOP
+            $)
+      $)
+      show(info + info.name, isdir, info!info.size)
       IF testflags(1) DO $( writes("****BREAK*N"); BREAK $)
+   $)
+   UNTIL list = 0 DO
+   $( LET next = list!n.link
+      UNLESS testflags(1) DO show(list + n.name, list!n.dir, list!n.size)
+      freevec(list)
+      list := next
    $)
    writef("%N files (%N bytes), %N directories*N", files, bytes, dirs)
    freeobj(lock)
+$)
+
+AND show(name, isdir, size) BE
+   TEST isdir
+   THEN $( writef("  %TU dir*N", name); dirs := dirs + 1 $)
+   OR $( writef("  %TU %I7*N", name, size)
+         files := files + 1
+         bytes := bytes + size
+      $)
+
+|| Put node into the list (sorted by name), and return the list
+AND insert(list, node) = VALOF
+$( LET p = @list
+   UNTIL !p = 0 | before(node + n.name, !p + n.name) DO p := !p + n.link
+   node!n.link := !p
+   !p := node
+   RESULTIS list
+$)
+
+|| Does name a come before name b? Without regard to case, then (for
+|| names that differ only in case) with it
+AND before(a, b) = VALOF
+$( LET la, lb = a%0, b%0
+   FOR i = 1 TO (la < lb -> la, lb) DO
+   $( LET ca, cb = capitalch(a%i), capitalch(b%i)
+      UNLESS ca = cb RESULTIS ca < cb
+   $)
+   UNLESS la = lb RESULTIS la < lb
+   FOR i = 1 TO la UNLESS a%i = b%i RESULTIS a%i < b%i
+   RESULTIS FALSE
 $)

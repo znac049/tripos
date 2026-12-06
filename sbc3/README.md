@@ -156,6 +156,8 @@ close, delete, rename and createdir, with a 24-block write-through cache
 and the free-block bitmap in store. Writing a file replaces any old one.
 
 `kernel/ex` is a disc `EX` (the archive's needs the Cambridge fileserver).
+It lists a directory by name, without regard to case (`ex dir NOSORT`:
+in the handler's order).
 
 **FAT0:** Task 5 (`kernel/sbc3-fat`) is a file handler for the card's
 first FAT partition (MBR types `$01 $04 $06 $0B $0C $0E`), on the
@@ -197,6 +199,19 @@ sudo umount /mnt
 ```
 
 Then, at Mega-DOS's prompt, `tripos` (or `run /cf0b/bin/tripos`).
+
+On a small card (64 MB, say) the two partitions can share it: 32 MB for
+TRIPOS (the default image's size) and the rest FAT16 (too small for
+FAT32, which needs 65525 clusters):
+
+```
+printf 'label: dos\nstart=2048, size=65536, type=7f\ntype=e\n' | sudo sfdisk /dev/sdX
+sudo dd if=work/stage3/tripos-disc.img of=/dev/sdX1 bs=512 conv=fsync
+sudo mkfs.vfat -F 16 -n SBC3 /dev/sdX2
+```
+
+(and `bin/tripos` on it, as above). For a smaller TRIPOS partition, make
+the image to match: `make DISC_BLOCKS=32768` for 16 MB.
 Mega-DOS says "cf0a: not mounted" at start-up: that's the TRIPOS
 partition, which it can't read. The program could equally go in the
 ROM disk's `bin`, with Mega-DOS's other programs.
