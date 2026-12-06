@@ -495,8 +495,8 @@ $( LET type = pkt!pkt.type
          a1!scb.pos, a1!scb.end := 0, bufbytes
          ENDCASE
       $)
-      CASE 'R':                        || readwords(fcb, v, n)
-         res := readbytes(a1, a2, a3 * bytesperword) / bytesperword
+      CASE 'R':                         || readwords: -n at the end of the
+         res := getwords(a1, a2, a3)    || file (its last word padded)
          ENDCASE
       CASE 'W':                        || writewords(fcb, v, n)
          res := writebytes(a1, a2, a3 * bytesperword)
@@ -635,6 +635,17 @@ $( LET done = 0
       fcb!fcb.pos := pos + len
    $)
    RESULTIS done
+$)
+
+|| getwords (readwords): n words from the file's position. At the end of the
+|| file the result is negative (TRIPOS's convention: copy and copydir stop
+|| there), and a last part-word is padded with zeros and counted
+AND getwords(fcb, v, n) = VALOF
+$( LET want = n * bytesperword
+   LET got = readbytes(fcb, v, want)
+   LET w = (got + bytesperword - 1) / bytesperword
+   FOR i = got TO w * bytesperword - 1 DO v%i := 0
+   RESULTIS got < want -> -w, w
 $)
 
 AND findoutput(scb, lockv, name) = VALOF

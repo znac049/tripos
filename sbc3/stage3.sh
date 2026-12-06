@@ -115,7 +115,8 @@ build() {   # $1 = LINUX or BARE
 }
 
 # The disc: C (the commands: everything that compiled, and our EX), S
-# (INITIAL-COMMANDS), T (temporary files)
+# (INITIAL-COMMANDS), T (temporary files), H (find routines for loadable
+# devices: EX: and EXALL:, which copydir uses) and L (their handler)
 mkdisc() {  # $1 = file, $2 = blocks
   $DISC create "$1" "$2" TRIPOS &&
   $DISC mkdir "$1" C && $DISC mkdir "$1" S && $DISC mkdir "$1" T &&
@@ -128,6 +129,10 @@ mkdisc() {  # $1 = file, $2 = blocks
   $DISC put "$1" "$O/memtest.obj" C.memtest &&
   $DISC put "$1" "$O/debugtest.obj" C.debugtest &&
   $DISC put "$1" "$O/validate.obj" C.validate &&
+  $DISC mkdir "$1" H && $DISC mkdir "$1" L &&
+  $DISC put "$1" "$W/tripos/sys/ex-load.obj" H.EX &&
+  $DISC put "$1" "$W/tripos/sys/ex-load.obj" H.EXALL &&
+  $DISC put "$1" "$W/tripos/sys/ex-handler.obj" L.EX-HANDLER &&
   printf 'echo "Welcome to TRIPOS on the SBC3"\n' > "$O/initial-commands" &&
   $DISC put "$1" "$O/initial-commands" S.INITIAL-COMMANDS &&
   $DISC check "$1"
@@ -148,9 +153,14 @@ if [ $HAVEQEMU = yes ]; then
 fi
 if [ $HAVEQEMU = yes ]; then
   echo "--- tripos3 under qemu (68030):"
-  ( cd "$O" && printf 'ex\nex c\ntype s.initial-commands\ntype s.initial-commands to t.greeting\ntype t.greeting\ncopy c.edit to t.e2\nrename t.e2 as t.e3\ncreatedir t.sub\nex t\ndelete t.greeting\ndelete t.e3\ndelete t.sub\nex t\nmemtest\nnonesuch\n' |
+  ( cd "$O" && printf 'ex\nex c\ntype s.initial-commands\ntype s.initial-commands to t.greeting\ntype t.greeting\ncopy c.edit to t.e2\nrename t.e2 as t.e3\ncreatedir t.sub\nex t\ndelete t.greeting\ndelete t.e3\ndelete t.sub\nex t\nmemtest\ncopydir s to t.s3\nnonesuch\n' |
     timeout 120 $QEMURUN ./tripos3-LINUX ) | tee "$O/qemu.log" | grep -v '^  [A-Za-z0-9-]* *[0-9]*$'
   grep -q "Welcome to TRIPOS" "$O/qemu.log" || { echo "TRIPOS didn't run its initial commands"; exit 1; }
+  # copydir (through EXALL: and OBJINFO): a word copy, so the file's
+  # contents and then zeros to a word's end
+  $DISC get "$O/tripos.disc" T.s3.INITIAL-COMMANDS "$O/s3.back" > /dev/null &&
+    cmp -s -n $(stat -c %s "$O/initial-commands") "$O/initial-commands" "$O/s3.back" ||
+    { echo "copydir didn't copy S"; exit 1; }
   $DISC check "$O/tripos.disc" || exit 1
 
   # The validator: discs damaged as a reset part way through a change

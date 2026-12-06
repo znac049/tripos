@@ -58,7 +58,7 @@ Old: `||` comments, `[ ]` -> `( )`, upper-case everything. Added:
 - `PRELOADHDR` (preload packet codes 3001-3006 and load-list layout; new values, consistent among seglib, preload-handler and preload).
 - `ASSIGNLIB` (make/delete assignment, modelled on `cli-init`).
 - `GETHEX`, `SORTLIST`: implemented and tested under cintsys (sort is a stable merge sort).
-- `OBJINFO`: interface (manifests, globals ug+112..114) copied from `com/bcpl/ex`; **functions are placeholders** returning FALSE/851 until our file handler defines the examine layout.
+- `OBJINFO`: interface (manifests, globals ug+112..114) copied from `com/bcpl/ex`; the functions (6 Dec) decode FH3's info vector as our handlers give it (see below).
 - `FORKSEG`: **placeholder** until klib's `createtask` is defined.
 - `LIBHDR-SBC3.inc`: `TCB.UPB`, `LOWBYTELS`, and `SPLIT : 107` (old name for `splitname`, used by `find`).
 - Patches to TRIPOS sources: `bcpl-syn` (close a block before `DEFAULT:`; 2019 BCPL forbids case labels inside a block with declarations), `ringprint` (typo `priter.vec`).
@@ -122,7 +122,7 @@ Cambridge Ring, SSP/BSP, ring name server, Cambridge fileserver, IBM 370 link an
 - **qemu:** commands load from `SYS:C`; `ex`, `type`, `type .. to`, `copy`, `rename`, `createdir`, `delete` all work; copies byte-exact (49 blocks; 75 blocks with an extension block); a disc written by TRIPOS passes tripdisc's check and amitools' fsck; a 2000-block disc mounts in a 4096-block partition.
 - **Runs on the board** (4 Dec, first try): a 16 GB CF card with an MBR (DOS) label (a GPT label won't do: TRIPOS reads MBR type bytes, and fdisk's GPT type 127 is just a menu number for a GUID), partition 1 type $7F, 64 MB, `tripos-disc.img` written to it with dd. `tripos3.srec`: boots, runs S.INITIAL-COMMANDS, `ex c` lists all 109 files; `copy c.edit to t.e2`, `rename`, `createdir`, `type .. to t.greeting`, `type t.greeting`, `delete`. Read back on Linux, `tripdisc.py check` is clean after each stage and the free count is exact (63821 at the start; 63770 with e3 (header + 49 data) and sub; 63819 after the deletes with t.greeting's 2 blocks left); t.greeting's content is right.
 - **Writes are never held back:** the block cache is write-through, and the bitmap is written after every request, so everything is on the card once a command returns to the prompt. A reset or card pull while a command is writing can leave the disc inconsistent, and there's no validator yet.
-- **Not done:** OBJINFO (could now be written over examine), the handler doesn't support update streams, locks for exclusive access aren't enforced, and `>` redirection isn't in this CLI (it's `TO`).
+- **Not done:** the handler doesn't support update streams, locks for exclusive access aren't enforced, and `>` redirection isn't in this CLI (it's `TO`).
 
 ## Plan agreed so far
 
@@ -137,6 +137,14 @@ Work items:
 6. ~~File system~~ **Done in stage 3** (own format; FAT later). Was: **writing a disc file handler**, since FH3 is not in the archive. Use `fh3hdr` (routine map), `fh3manifests`, MANHDR `ACTION.*` and the PDP-11 `ex`'s examine layout as the specification; then implement `OBJINFO` and a disc-only `EX`. Also a host tool to build TRIPOS file-system disk images.
 
 Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on top of the Mega-DOS cintsys port, which would have avoided the FH3 gap. The choice is bare metal, so the file handler has to be written (item 6).
+
+## OBJINFO, EX: and copydir (6 Dec 2026)
+
+- `stubs/OBJINFO.h` implemented over FH3's info vector (both handlers give it): key (key!0), size (size!0 0, size!1 bytes: tls splits it into K and bytes, ex prints size!1), access (#X0007: r, w, d), type (filehdr's type.dir 1 / type.file 2 from INFO.DTYPE), date (INFO.DATE, 3 words); objinfo.lock examines a lock (task.filehandler for lock 0), objinfo.obj a name. Its own literals, so it needs no other header. Written in the modern dialect (in hdr mode the converter doesn't change OR to ELSE). Users: copydir, createdir, tls, ex-handler (alter and the archive's ex are Cambridge-only).
+- The info vector: com/bcpl/ex gives it 55 words, so the handlers mustn't write beyond; sbc3-fat's root examine zeroed to INFO.UPB (64): now to INFO.COMMENT.
+- **Loadable devices:** with no assignment for a device, BLIB's finddevice CALLSEGs `SYS:H.<device>`. The disc now has H.EX and H.EXALL (sys/ex-load: it loads SYS:L.EX-HANDLER and createtasks it with the directory, the SCB and the EXALL flag) and L.EX-HANDLER. copydir opens EXALL:dir.
+- **readwords:** TRIPOS's convention (com/bcpl/copy: `writewords(v, ABS res) REPEATUNTIL res<=0`) is a negative result at the end of the file. Both handlers' 'R' now return -n there, the last part-word padded with zeros and counted (it used to drop it). So a word copy of a 37-byte file has 40 bytes.
+- **qemu:** `type ex:s`; `copydir s to t.s2`, `copydir c to t.cc` (all 112 identical; the 37-byte file kept, padded to 40); in stage3.sh's session.
 
 ## The disc validator (6 Dec 2026)
 
@@ -183,4 +191,4 @@ Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on t
 - `kernel/memtest` on the disc: the store map, then 64 KB vectors until getvec fails, an address pattern written and checked. qemu: 1263 K words; 77 vectors, 15 in bank 1, 0 bad.
 - Not yet on the board.
 
-Stage 3 is done on the board, with bank 1, DEBUG, booting from a file and FAT0:, and `ex` sorts (6 Dec: by name, case-insensitively; NOSORT for the handler's order). Then the disc validator (6 Dec). Next, the user's choice of the smaller items: OBJINFO, BS as an erase key in the console handler.
+Stage 3 is done on the board, with bank 1, DEBUG, booting from a file and FAT0:, and `ex` sorts (6 Dec: by name, case-insensitively; NOSORT for the handler's order). Then the disc validator (6 Dec). Then OBJINFO, EX:/EXALL: and copydir (6 Dec). Next: BS as an erase key in the console handler.

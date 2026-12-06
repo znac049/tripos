@@ -171,6 +171,17 @@ be closed first. stage3.sh tests it on discs damaged in each of those
 ways, and on one left by killing qemu during copies
 (`disc/validatetest.py`, checked by tripdisc's checker).
 
+**EX: and EXALL:** are loadable devices: opening `EXALL:dir` (as
+`copydir` does) runs the find routine `SYS:H.EXALL` (the archive's
+`ex-load`, also `SYS:H.EX`), which starts `SYS:L.EX-HANDLER` in a task of
+its own to read out the names in the directory (`type ex:c`). So
+`copydir from to [QUIET]` copies a directory tree. It copies with
+`readwords`/`writewords`, as TRIPOS did: a file whose length isn't a
+whole number of words gets zeros to the end of its last word. (The
+handlers' `readwords` returns a negative count at the end of the file,
+TRIPOS's convention, which copy and copydir stop on.) copydir joins names
+with `.`, so it's for the TRIPOS disc, not FAT0:.
+
 `kernel/ex` is a disc `EX` (the archive's needs the Cambridge fileserver).
 It lists a directory by name, without regard to case (`ex dir NOSORT`:
 in the handler's order).
@@ -307,9 +318,12 @@ TRIPOS clean.
     they only need to agree among seglib, preload-handler and preload).
   - `ASSIGNLIB.h`: make/delete assignment, modelled on `cli-init`.
   - `GETHEX.h`, `SORTLIST.h`: implemented and tested under cintsys.
-  - `OBJINFO.h`: interface copied from `com/bcpl/ex`; the functions are
-    placeholders that fail until the SBC3 file handler fixes the examine
-    layout.
+  - `OBJINFO.h`: the interface of `com/bcpl/ex`'s copy (manifests, globals
+    ug+112..114), its functions decoding the SBC3 handlers' examine reply
+    (FH3's info vector): key, size (bytes: 0 and the size), access (all:
+    a disc has no protection), type (1 directory, 2 file), date; and
+    `objinfo.lock`/`objinfo.obj` to examine a lock or a name. `copydir`,
+    `createdir`, `tls` and the EX: handler use it.
   - `FORKSEG.h`: placeholder until klib defines `createtask`'s arguments.
   - `LIBHDR-SBC3.inc`: appended to LIBHDR. Adds `TCB.UPB = 40` and
     `LOWBYTELS = FALSE` (68000 values from `std-libhdr`) and `SPLIT` (old
