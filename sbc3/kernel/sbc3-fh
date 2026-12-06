@@ -7,6 +7,17 @@
 || (or '/') between names, as TRIPOS does; a name may start with
 || "device:" (relative to the lock it came with, or the root for ":").
 ||
+|| Validation: the root's bitmap flag (as AmigaDOS's) is 0 while the disc
+|| may be inconsistent: from the first change in a request until the
+|| request is done and no file is open for output. A disc mounted with
+|| the flag 0 is validated: the tree is walked from the root, every
+|| header, extension and data block checked (a hash chain is cut at a
+|| block that isn't a header of its directory; a file is truncated at a
+|| data or extension block that isn't its own, and its size made the sum
+|| of its data blocks), and the bitmap made again from the blocks found.
+|| The startup packet's res2 is the number of problems fixed (-1: no
+|| validation was needed); 'V' (VALIDATE) validates on request.
+||
 || Streams: the handler sets up the stream's buffer and its refill and
 || empty functions (run by the client task; they send ACTION.READ and
 || ACTION.WRITE back here), as TRIPOS handlers do. readwords and
@@ -65,6 +76,14 @@ MANIFEST $(
    fcb.curkey  = 9
    fcb.curlen  = 10
    fcb.upb     = 10
+
+   v.dirs      = 0              || validation's counts
+   v.files     = 1
+   v.cut       = 2              || entries cut from hash chains
+   v.trunc     = 3              || files truncated
+   v.leaked    = 4              || blocks marked used, but not in use: freed
+   v.lost      = 5              || blocks in use, but marked free
+   v.upb       = 5
 $)
 
 GLOBAL $(
@@ -80,12 +99,19 @@ GLOBAL $(
    cacheage    : ug+19
    clock       : ug+20
    usedblocks  : ug+21
+   discdirty   : ug+22          || the root's flag says "not validated"
+   openouts    : ug+23          || files open for output
+   newmap      : ug+24          || validation: the bitmap being made
+   vstats      : ug+25
+   valreport   : ug+26          || problems fixed at mount, or -1
+   rootflag    : ug+27
 $)
 
 LET start(pkt) BE
 $( init()
    $( handle(pkt)
       flushbitmap()
+      IF discdirty & openouts = 0 DO markclean()
       pkt := taskwait()
    $) REPEAT
 $)
@@ -149,6 +175,8 @@ $( cachekey := getvec(ncache)
       cachebuf!i := getvec(bs-1)
    $)
    clock, mounted, bitmap, bmdirty := 0, FALSE, 0, 0
+   discdirty, openouts, valreport := FALSE, 0, -1
+   vstats := getvec(v.upb)
    nblocks := devio(disc.size, 0, 0)
    IF nblocks < 8 RETURN
    rootkey := nblocks/2
@@ -160,6 +188,7 @@ $( cachekey := getvec(ncache)
    $)
    $( LET r = getblk(rootkey)
       IF r = 0 | r!b.type ~= t.header | r!b.stype ~= st.root | sum(r) ~= 0 RETURN
+      rootflag := r!b.bmflag
       nbmkeys := 0
       FOR i = 0 TO 24 DO UNLESS r!(b.bmpages+i) = 0 DO
       $( bmkeys!nbmkeys := r!(b.bmpages+i)
@@ -181,6 +210,7 @@ $( cachekey := getvec(ncache)
       $)
    $)
    mounted := TRUE
+   UNLESS rootflag = -1 DO valreport := validate()
 $)
 
 AND isfree(k) = ((bitmap!(k/32) >> (k REM 32)) & 1) = 1
@@ -392,16 +422,28 @@ $( LET type = pkt!pkt.type
    LET res = FALSE
    result2 := 0
    IF type = action.startup | type = 0 | type = action.die DO
-   $( returnpkt(pkt, TRUE, 0)
+   $( returnpkt(pkt, TRUE, valreport)
       RETURN
    $)
    UNLESS mounted DO
    $( returnpkt(pkt, FALSE, error.device.not.mounted)
       RETURN
    $)
+   IF type = act.findoutput | type = action.findoutput | type = action.write |
+      type = 'W' | type = action.closeoutput | type = action.deleteobject |
+      type = action.renameobject | type = action.createdir DO markdirty()
    SWITCHON type INTO
    $( DEFAULT:
          result2 := error.actionnotknown
+         ENDCASE
+
+      CASE 'V':                         || validate: a1 gets the counts
+         TEST openouts > 0
+         THEN result2 := error.objectinuse
+         OR $( validate()
+               UNLESS a1 = 0 DO FOR i = 0 TO v.upb DO a1!i := vstats!i
+               res := TRUE
+            $)
          ENDCASE
 
       CASE action.locateobject:
@@ -619,6 +661,7 @@ $( LET last = VEC 31/bytesperword
    scb!scb.func2 := fh.deplete
    scb!scb.func3 := fh.endout
    scb!scb.arg1 := fcb
+   openouts := openouts + 1
    RESULTIS TRUE
 $)
 
@@ -697,6 +740,7 @@ $( LET ok = flushcur(fcb, FALSE)
    LET keys = fcb!fcb.keys
    LET hk = k
    LET b = getblk(k)
+   openouts := openouts - 1
    b!b.bytesize := fcb!fcb.size
    b!b.first := n = 0 -> 0, keys!0
    datstamp(b + b.days)
@@ -763,4 +807,171 @@ $( LET fname = VEC 31/bytesperword
    putblk(k, b)
    link(tdir, k)
    RESULTIS TRUE
+$)
+
+|| Validation
+
+AND markdirty() BE UNLESS discdirty DO
+$( LET r = getblk(rootkey)
+   UNLESS r = 0 DO $( r!b.bmflag := 0; putblk(rootkey, r) $)
+   discdirty := TRUE
+$)
+
+AND markclean() BE
+$( LET r = getblk(rootkey)
+   UNLESS r = 0 DO $( r!b.bmflag := -1; putblk(rootkey, r) $)
+   discdirty := FALSE
+$)
+
+AND inrange(k) = 2 <= k < nblocks
+AND isused(k) = ((newmap!(k/32) >> (k REM 32)) & 1) = 0
+AND used(k) BE newmap!(k/32) := newmap!(k/32) & ~(1 << (k REM 32))
+
+AND count(i) BE vstats!i := vstats!i + 1
+
+|| Make the bitmap again from the tree, mending what's wrong on the way:
+|| the number of problems fixed
+AND validate() = VALOF
+$( newmap := getvec(nblocks/32 + 1)
+   IF newmap = 0 RESULTIS 0
+   FOR i = 0 TO nblocks/32 DO newmap!i := -1
+   FOR i = 0 TO v.upb DO vstats!i := 0
+   used(rootkey)
+   FOR p = 0 TO nbmkeys-1 DO used(bmkeys!p)
+   checkdir(rootkey, 0)
+   usedblocks := 0
+   FOR k = 2 TO nblocks-1 DO
+   $( LET wasfree, nowfree = isfree(k), NOT isused(k)
+      IF wasfree & NOT nowfree DO count(v.lost)
+      IF nowfree & NOT wasfree DO count(v.leaked)
+      UNLESS nowfree DO usedblocks := usedblocks + 1
+   $)
+   freevec(bitmap)
+   bitmap := newmap
+   bmdirty := (1 << nbmkeys) - 1
+   flushbitmap()
+   markclean()
+   RESULTIS vstats!v.cut + vstats!v.trunc + vstats!v.leaked + vstats!v.lost
+$)
+
+|| Is k a header that belongs in directory dk's chain `slot`? 1 yes, -1 a
+|| header that doesn't belong there (skip it: its own chain goes on), 0 no
+|| header (or one already seen: the chain must end here)
+AND goodheader(k, dk, slot) = VALOF
+$( LET b = ?
+   UNLESS inrange(k) RESULTIS 0
+   IF isused(k) RESULTIS 0
+   b := getblk(k)
+   IF b = 0 RESULTIS 0
+   IF sum(b) ~= 0 | b!b.type ~= t.header | b!b.key ~= k RESULTIS 0
+   UNLESS b!b.stype = st.file | b!b.stype = st.userdir RESULTIS 0
+   UNLESS 1 <= (b + b.name)%0 <= 30 RESULTIS 0
+   IF b!b.parent ~= dk | hash(b + b.name) ~= slot RESULTIS -1
+   RESULTIS 1
+$)
+
+AND checkdir(dk, depth) BE
+$( count(v.dirs)
+   FOR slot = 0 TO ht-1 DO
+   $( LET pk, pw = dk, b.hashtab + slot     || the link: word pw of block pk
+      $( LET d = getblk(pk)
+         LET k, g = ?, ?
+         IF d = 0 BREAK
+         k := d!pw
+         IF k = 0 BREAK
+         g := goodheader(k, dk, slot)
+         TEST g = 1
+         THEN $( used(k)
+                 TEST getblk(k)!b.stype = st.userdir
+                 THEN TEST depth < 100
+                      THEN checkdir(k, depth + 1)
+                      OR count(v.cut)
+                 OR checkfile(k)
+                 pk, pw := k, b.hashchain
+              $)
+         OR $( LET next = g = 0 -> 0, getblk(k)!b.hashchain
+               d := getblk(pk)
+               d!pw := next
+               putblk(pk, d)
+               count(v.cut)
+            $)
+      $) REPEAT
+   $)
+$)
+
+|| A file: its data blocks, in order, through its extension blocks; it's
+|| truncated at the first that isn't right
+AND checkfile(hk) BE
+$( LET kb = hk                   || the block holding the keys
+   LET n, total, last = 0, 0, 0  || data blocks, bytes, the last good one
+   count(v.files)
+   $( LET cnt = getblk(kb)!b.seq
+      UNLESS 0 <= cnt <= ht DO
+      $( truncate(hk, kb, 0, last)
+         GOTO done
+      $)
+      FOR j = 0 TO cnt-1 DO
+      $( LET dk = getblk(kb)!(b.hashtab + ht - 1 - j)
+         UNLESS gooddata(dk, hk, n + 1) DO
+         $( truncate(hk, kb, j, last)
+            GOTO done
+         $)
+         used(dk)
+         total := total + getblk(dk)!b.size
+         last, n := dk, n + 1
+      $)
+      $( LET e = getblk(kb)!b.ext
+         IF e = 0 GOTO done
+         UNLESS goodext(e, hk) DO
+         $( truncate(hk, kb, cnt, last)
+            GOTO done
+         $)
+         used(e)
+         kb := e
+      $)
+   $) REPEAT
+done:
+   $( LET h = getblk(hk)
+      UNLESS h!b.bytesize = total DO
+      $( h!b.bytesize := total
+         putblk(hk, h)
+         count(v.trunc)
+      $)
+   $)
+$)
+
+AND gooddata(k, hk, seq) = VALOF
+$( LET b = ?
+   UNLESS inrange(k) RESULTIS FALSE
+   IF isused(k) RESULTIS FALSE
+   b := getblk(k)
+   RESULTIS b ~= 0 & sum(b) = 0 & b!b.type = t.data.blk & b!b.key = hk &
+            b!b.seq = seq & 0 <= b!b.size <= databytes
+$)
+
+AND goodext(k, hk) = VALOF
+$( LET b = ?
+   UNLESS inrange(k) RESULTIS FALSE
+   IF isused(k) RESULTIS FALSE
+   b := getblk(k)
+   RESULTIS b ~= 0 & sum(b) = 0 & b!b.type = t.ext & b!b.key = k &
+            b!b.parent = hk & 0 <= b!b.seq <= ht
+$)
+
+|| Keep the first j keys of block kb and nothing after; the last data
+|| block kept ends the chain
+AND truncate(hk, kb, j, last) BE
+$( LET b = getblk(kb)
+   FOR i = j TO ht-1 DO b!(b.hashtab + ht - 1 - i) := 0
+   b!b.seq := j
+   b!b.ext := 0
+   putblk(kb, b)
+   TEST last = 0
+   THEN $( LET h = getblk(hk)
+           h!b.first := 0
+           putblk(hk, h)
+        $)
+   OR $( LET lb = getblk(last)
+         UNLESS lb!b.first = 0 DO $( lb!b.first := 0; putblk(last, lb) $)
+      $)
 $)

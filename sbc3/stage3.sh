@@ -42,7 +42,7 @@ cp "$W/tripos/sys/blib.obj" "$W/tripos/sys/cohand.obj" "$W/tripos/sys/cli.obj" "
 
 # Our BCPL: convert, compile, assemble
 export BCPLROOT=$C BCPLPATH=$C/cin BCPLHDRS=$W/hdr:$C/g BCPLSCRIPTS=$C/s
-for m in sbc3-fh sbc3-fat sbc3-cli-init sbc3-debug ex memtest debugtest; do
+for m in sbc3-fh sbc3-fat sbc3-cli-init sbc3-debug ex memtest debugtest validate; do
   python3 -I "$HERE/tripos2modern.py" src -o "$O" -H "$W/hdr" -D COMMAND "$HERE/kernel/$m"
   ( cd "$O" &&
     "$C/bin/cintsys" -c "$TOOLS/bcpl2sial $m.b to $m.sial" &&
@@ -127,6 +127,7 @@ mkdisc() {  # $1 = file, $2 = blocks
   $DISC put "$1" "$O/ex.obj" C.ex &&
   $DISC put "$1" "$O/memtest.obj" C.memtest &&
   $DISC put "$1" "$O/debugtest.obj" C.debugtest &&
+  $DISC put "$1" "$O/validate.obj" C.validate &&
   printf 'echo "Welcome to TRIPOS on the SBC3"\n' > "$O/initial-commands" &&
   $DISC put "$1" "$O/initial-commands" S.INITIAL-COMMANDS &&
   $DISC check "$1"
@@ -151,6 +152,12 @@ if [ $HAVEQEMU = yes ]; then
     timeout 120 $QEMURUN ./tripos3-LINUX ) | tee "$O/qemu.log" | grep -v '^  [A-Za-z0-9-]* *[0-9]*$'
   grep -q "Welcome to TRIPOS" "$O/qemu.log" || { echo "TRIPOS didn't run its initial commands"; exit 1; }
   $DISC check "$O/tripos.disc" || exit 1
+
+  # The validator: discs damaged as a reset part way through a change
+  # could leave them (and a real crash: qemu killed during copies),
+  # validated at mount and checked by tripdisc
+  echo "--- the validator under qemu:"
+  python3 -I "$HERE/disc/validatetest.py" "$O" $QEMURUN || exit 1
 
   # FAT0: the FAT handler on FAT12, FAT16 and FAT32 images made by
   # mkfs.vfat and filled by mtools; fsck.fat and mtools check what TRIPOS

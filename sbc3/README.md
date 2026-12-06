@@ -155,6 +155,22 @@ refilled and emptied with ACTION.READ/WRITE, and readwords/writewords),
 close, delete, rename and createdir, with a 24-block write-through cache
 and the free-block bitmap in store. Writing a file replaces any old one.
 
+**Validation.** While a change is in progress, or a file is open for
+output, the handler marks the root's bitmap flag (AmigaDOS's) "not
+validated"; when it's done, "validated" again. A disc mounted "not
+validated" (left so by a reset part way through a copy, say) is
+validated: the tree is walked from the root and every header, extension
+and data block checked; an entry that isn't a header of its directory is
+cut from its hash chain, a file is truncated at the first block that
+isn't its own (and its size made the sum of its data blocks), and the
+free-block bitmap is made again from the blocks in use. cli-init says
+when it happened ("The TRIPOS disc wasn't left complete: validated, 5
+problems fixed"). `validate [disc]` (`kernel/validate`) does it on
+request and says what it found; files open for output on the disc must
+be closed first. stage3.sh tests it on discs damaged in each of those
+ways, and on one left by killing qemu during copies
+(`disc/validatetest.py`, checked by tripdisc's checker).
+
 `kernel/ex` is a disc `EX` (the archive's needs the Cambridge fileserver).
 It lists a directory by name, without regard to case (`ex dir NOSORT`:
 in the handler's order).
@@ -311,9 +327,10 @@ TRIPOS clean.
 - `kernel/`: `klib68k.asm` (stage 1), `tripos68k.asm` (stages 2 and 3),
   `vasm2gas.py`, `mksrec.py`, and the BCPL: `stage1test`, `stage2test`,
   `nofs-handler`, `stage2-cli-init`, `sbc3-cli-init`, `sbc3-fh`, `ex`,
-  `memtest`, `sbc3-debug`, `debugtest`, `sbc3-fat`.
+  `memtest`, `sbc3-debug`, `debugtest`, `sbc3-fat`, `validate`.
 - `disc/tripdisc.py`: makes and reads TRIPOS discs on the host
-  (`create IMG BLOCKS [NAME]`, `mkdir`, `put`, `get`, `list`, `check`).
+  (`create IMG BLOCKS [NAME]`, `mkdir`, `put`, `get`, `list`, `check`);
+  `disc/validatetest.py` tests the validator.
 - `tripobj.py`: checks a TRIPOS object file (`check OBJ`), or assembles
   sial-68k's output with GNU `as` and checks that (`gas ASM [OBJ]`).
 - `sbc3/sial-68k-tripos.patch`: for the SBC3 repo. Adds the `TRIPOS`

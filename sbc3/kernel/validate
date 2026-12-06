@@ -1,0 +1,59 @@
+|| VALIDATE for the SBC3: check a TRIPOS disc and mend it, as its handler
+|| does at mount when the disc was left half-changed (by a reset, say):
+|| the tree walked from the root, entries that aren't right cut from
+|| their hash chains, files truncated at a block that isn't theirs, and
+|| the free-block bitmap made again from the blocks in use.
+||
+||   validate [disc]       SYS: if none is given
+||
+|| Files open for output on the disc must be closed first.
+
+SECTION "VALIDATE"
+
+GET "LIBHDR"
+GET "MANHDR"
+GET "FH3MANIFESTS"
+
+MANIFEST $(
+   v.dirs = 0; v.files = 1; v.cut = 2; v.trunc = 3; v.leaked = 4; v.lost = 5
+   v.upb = 5
+$)
+
+LET start() BE
+$( LET argv = VEC 20
+   LET v = VEC v.upb
+   LET name, lock, task = ?, ?, ?
+   IF rdargs("DISC", argv, 20) = 0 DO
+   $( writes("Bad arguments for VALIDATE*N")
+      stop(20)
+   $)
+   name := argv!0 = 0 -> "SYS:", argv!0
+   lock := locatedir(name)
+   IF lock = 0 DO
+   $( writef("Can't find *"%S*"*N", name)
+      stop(20)
+   $)
+   task := lock!lock.task
+   freeobj(lock)
+   UNLESS sendpkt(notinuse, task, 'V', 0, 0, v) DO
+   $( LET r2 = result2
+      writef("Can't validate %S: ", name)
+      TEST r2 = error.objectinuse
+      THEN writes("a file is open for output*N")
+      OR TEST r2 = error.actionnotknown
+         THEN writes("its handler doesn't validate*N")
+         OR writef("error %N*N", r2)
+      stop(20)
+   $)
+   writef("%S has %N directories and %N files*N", name, v!v.dirs, v!v.files)
+   TEST v!v.cut + v!v.trunc + v!v.leaked + v!v.lost = 0
+   THEN writes("No problems found*N")
+   OR $( UNLESS v!v.cut = 0 DO
+            writef("%N entries removed from their directories*N", v!v.cut)
+         UNLESS v!v.trunc = 0 DO writef("%N files truncated*N", v!v.trunc)
+         UNLESS v!v.leaked = 0 DO
+            writef("%N blocks not in use were marked used: freed*N", v!v.leaked)
+         UNLESS v!v.lost = 0 DO
+            writef("%N blocks in use were marked free: marked used*N", v!v.lost)
+      $)
+$)

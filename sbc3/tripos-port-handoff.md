@@ -138,6 +138,14 @@ Work items:
 
 Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on top of the Mega-DOS cintsys port, which would have avoided the FH3 gap. The choice is bare metal, so the file handler has to be written (item 6).
 
+## The disc validator (6 Dec 2026)
+
+- **In sbc3-fh.** The root's bitmap flag (bs-50, -1 valid, as AmigaDOS) goes to 0 (`markdirty`) before any request that changes the disc (findoutput, write, 'W', closeoutput, delete, rename, createdir) and back to -1 (`markclean`) after a request once no file is open for output (`openouts`). Mounting with the flag not -1 runs `validate`: `checkdir` walks every hash chain (a link to a block that isn't a header, or one already seen, ends the chain; a good header with the wrong parent or hash slot is skipped over, as a rename reset part way leaves); `checkfile` follows the data keys through the extension blocks, checking each data block (type, owner, sequence, size, checksum) and extension (type, parent, checksum), and truncates at the first bad one (keys cleared, the last good data block's next 0, bytesize the sum of the data blocks'); then the bitmap is made again from the blocks reached, and the counts kept (directories, files, entries cut, files truncated, blocks freed, blocks marked used).
+- The startup packet's res2 is the number of problems fixed at mount (-1: none needed); cli-init reports it. 'V' (arg1 a vector for the six counts) validates on request, refused (ERROR.OBJECTINUSE) while a file is open for output, whose data blocks aren't linked yet. `kernel/validate` sends it.
+- An interrupted copy leaves an empty file (the header is written with no keys until close): its data blocks are freed.
+- **qemu:** `disc/validatetest.py` (in stage3.sh): leaked blocks, lost blocks, a bad extension pointer, a bad data block half way, a hash slot pointing at a non-header, a header in two directories, and qemu killed during copies; each validated at mount, then VALIDATE finds nothing, the flag is -1, and tripdisc's checker (sizes, sequences, bitmap) passes.
+- **Not yet on the board.**
+
 ## FAT0: (4 Dec 2026)
 
 - **Disc device -6** in the kernel: the disc driver's DCBs have a unit (DCB_UNIT, word 8: 0 TRIPOS, 1 FAT) and, under LINUX, their own file (DCB_FD, word 9). BARE: unit 1 is the first MBR partition of a FAT type ($01 $04 $06 $0B $0C $0E); LINUX: `fat.disc`.
@@ -175,4 +183,4 @@ Considered and set aside on 4 Dec: **Cintpos** (TRIPOS rebuilt on Cintcode) on t
 - `kernel/memtest` on the disc: the store map, then 64 KB vectors until getvec fails, an address pattern written and checked. qemu: 1263 K words; 77 vectors, 15 in bank 1, 0 bad.
 - Not yet on the board.
 
-Stage 3 is done on the board, with bank 1, DEBUG, booting from a file and FAT0:, and `ex` sorts (6 Dec: by name, case-insensitively; NOSORT for the handler's order). Next, the user's choice of the smaller items: a disc validator, OBJINFO, BS as an erase key in the console handler.
+Stage 3 is done on the board, with bank 1, DEBUG, booting from a file and FAT0:, and `ex` sorts (6 Dec: by name, case-insensitively; NOSORT for the handler's order). Then the disc validator (6 Dec). Next, the user's choice of the smaller items: OBJINFO, BS as an erase key in the console handler.

@@ -44,6 +44,10 @@ LET cli.init(parm.pkt) = VALOF
     pkt!pkt.id := task.filehandler
     pkt!pkt.type := action.startup
     UNLESS qpkt(pkt)=0 DO taskwait()
+    // res2: the problems it fixed validating the disc, -1 if it didn't
+    IF pkt!pkt.res2 >= 0 DO
+       writef("The TRIPOS disc wasn't left complete: validated, %N %S fixed*N",
+              pkt!pkt.res2, pkt!pkt.res2 = 1 -> "problem", "problems")
 
     pkt!pkt.id := fat.task               // the FAT handler
     pkt!pkt.type := action.startup
